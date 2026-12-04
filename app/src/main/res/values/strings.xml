@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">PatientTrader</string>
+    <string name="acc_desc">Lets PatientTrader tap the BUY and SELL circles you place on screen.</string>
+</resources>
