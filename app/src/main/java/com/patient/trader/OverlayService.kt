@@ -37,7 +37,7 @@ import android.widget.TextView
 class OverlayService : Service() {
 
     companion object {
-        private const val OCR_EVERY_MS = 2500L
+        private const val OCR_EVERY_MS = 2000L
         private const val MIN_PAYOUT = 80
         private const val POOR_Q = 42
         private const val POOR_FOR_MS = 15000L
@@ -47,6 +47,11 @@ class OverlayService : Service() {
         private const val BAD_MARKET_MS = 600000L
         private const val MAX_SWITCHES = 6
         private const val EVAL_MS = 15000L
+        private const val ZOOM_MIN = 28          // fewer candles than this = zoom out
+        private const val ZOOM_MAX = 80          // more candles than this = zoom in
+        private const val ZOOM_TARGET = 45f
+        private const val STALE_FRAME_MS = 4000L
+        private const val TICK_MS = 150L
     }
 
     private class Pending(
@@ -118,6 +123,38 @@ class OverlayService : Service() {
     // market picker
     private lateinit var mktView: CircleView
     private lateinit var mktLp: WindowManager.LayoutParams
+    // TIME circle (opens the trade-time picker) and ZOOM circle (centre of the pinch gesture)
+    private lateinit var timeView: CircleView
+    private lateinit var timeLp: WindowManager.LayoutParams
+    private lateinit var zoomView: CircleView
+    private lateinit var zoomLp: WindowManager.LayoutParams
+    private lateinit var autoTimeBtn: Button
+    private lateinit var autoZoomBtn: Button
+    @Volatile private var timeAuto = true
+    @Volatile private var zoomAuto = true
+    @Volatile private var pixMasks: List<Rect> = emptyList()   // everything of ours on screen (for candle pixels)
+    @Volatile private var zoomCx = 0
+    @Volatile private var zoomCy = 0
+    // trade-time machine: 0 idle, 1 tap TIME circle, 2 pick preset, 3 verify, 4 close picker
+    @Volatile private var ts = 0
+    @Volatile private var tsAt = 0L
+    @Volatile private var tsTarget = 0
+    @Volatile private var tsChosen = 0
+    @Volatile private var tsTries = 0
+    @Volatile private var tsClose = 0
+    @Volatile private var tsCloseOnly = false
+    @Volatile private var lastTsStart = 0L
+    @Volatile private var timeFails = 0
+    @Volatile private var timeBrokenUntil = 0L
+    // zoom
+    @Volatile private var zoomSettleUntil = 0L
+    @Volatile private var zoomPauseUntil = 0L
+    @Volatile private var zoomTries = 0
+    @Volatile private var zoomPrevN = 0
+    @Volatile private var zoomLastOut = false
+    @Volatile private var zoomInvert = false
+    @Volatile private var zoomChecked = true
+    @Volatile private var streakSince = 0L
     private lateinit var controlsBox: LinearLayout
     private lateinit var autoMktBtn: Button
     private lateinit var copyBtn: Button
@@ -392,6 +429,14 @@ class OverlayService : Service() {
         wm.addView(buyView, buyLp)
         wm.addView(sellView, sellLp)
         wm.addView(mktView, mktLp)
+        timeView = CircleView(this, "TIME", Color.rgb(155, 89, 182))
+        zoomView = CircleView(this, "ZOOM", Color.rgb(243, 156, 18))
+        timeLp = params(dp(36), dp(36), (m.widthPixels * 0.40f).toInt(), (m.heightPixels * 0.71f).toInt())
+        zoomLp = params(dp(44), dp(44), (m.widthPixels * 0.40f).toInt(), (m.heightPixels * 0.38f).toInt())
+        wm.addView(timeView, timeLp)
+        wm.addView(zoomView, zoomLp)
+        makeDraggable(timeView, timeView, timeLp)
+        makeDraggable(zoomView, zoomView, zoomLp)
         makeDraggable(buyView, buyView, buyLp)
         makeDraggable(sellView, sellView, sellLp)
         makeDraggable(mktView, mktView, mktLp)
@@ -424,7 +469,7 @@ class OverlayService : Service() {
         CopyFeed.url = urlEt.text.toString().trim()
         inputsBox = LinearLayout(this)
         inputsBox.orientation = LinearLayout.VERTICAL
-        inputsBox.addView(row("Trade sec (0=auto)", secEt))
+        inputsBox.addView(row("Trade sec (0=auto pick)", secEt))
         inputsBox.addView(row("Loss limit", lossEt))
         inputsBox.addView(row("Copy feed URL", urlEt, 110))
         panel.addView(inputsBox)
@@ -474,6 +519,48 @@ class OverlayService : Service() {
             tgRow.addView(b, lp)
         }
         controlsBox.addView(tgRow)
+
+        // AUTO TIME / AUTO ZOOM toggles + manual pinch buttons
+        autoTimeBtn = smallBtn("AUTO TIME", Color.rgb(142, 68, 173))
+        autoZoomBtn = smallBtn("AUTO ZOOM", Color.rgb(211, 84, 0))
+        val tgRow2 = LinearLayout(this)
+        tgRow2.orientation = LinearLayout.HORIZONTAL
+        for (b in listOf(autoTimeBtn, autoZoomBtn)) {
+            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            lp.setMargins(dp(2), dp(4), dp(2), 0)
+            tgRow2.addView(b, lp)
+        }
+        controlsBox.addView(tgRow2)
+        val zOutBtn = smallBtn("ZOOM OUT", Color.rgb(99, 110, 114))
+        val zInBtn = smallBtn("ZOOM IN", Color.rgb(99, 110, 114))
+        val tBtn = smallBtn("SET TIME", Color.rgb(99, 110, 114))
+        val zRow = LinearLayout(this)
+        zRow.orientation = LinearLayout.HORIZONTAL
+        for (b in listOf(zOutBtn, zInBtn, tBtn)) {
+            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            lp.setMargins(dp(2), dp(4), dp(2), 0)
+            zRow.addView(b, lp)
+        }
+        controlsBox.addView(zRow)
+        zOutBtn.setOnClickListener { manualZoom(true) }
+        zInBtn.setOnClickListener { manualZoom(false) }
+        tBtn.setOnClickListener { manualSetTime() }
+        autoTimeBtn.setOnClickListener {
+            timeAuto = !timeAuto
+            timeBrokenUntil = 0L
+            timeFails = 0
+            paintToggles()
+            statusTv.text = if (timeAuto) "Auto time ON: the bot picks S15/S30/M1... per trade (needs the TIME circle on the time box)."
+            else "Auto time OFF: the time set in the app / Trade sec is used."
+        }
+        autoZoomBtn.setOnClickListener {
+            zoomAuto = !zoomAuto
+            zoomTries = 0
+            zoomPauseUntil = 0L
+            paintToggles()
+            statusTv.text = if (zoomAuto) "Auto zoom ON: pinches the chart around the ZOOM circle until $ZOOM_MIN-$ZOOM_MAX candles show."
+            else "Auto zoom OFF."
+        }
         paintToggles()
 
         modeBtn = smallBtn("DEMO", Color.rgb(127, 140, 141))
@@ -517,6 +604,12 @@ class OverlayService : Service() {
             noCandlesSince = 0L
             slotId = -1L
             ms = 0
+            ts = 0
+            timeFails = 0
+            timeBrokenUntil = 0L
+            zoomTries = 0
+            zoomPauseUntil = 0L
+            zoomSettleUntil = 0L
             Gut.reset()
             CopyFeed.clear()
             lastSetupAt = System.currentTimeMillis()
@@ -594,11 +687,16 @@ class OverlayService : Service() {
         copyBtn.setBackgroundColor(
             if (copyOn) Color.rgb(142, 68, 173) else if (pro != null) Color.rgb(39, 174, 96) else Color.rgb(99, 110, 114)
         )
+        autoTimeBtn.text = if (timeAuto) "AUTO TIME: ON" else "AUTO TIME: OFF"
+        autoTimeBtn.setBackgroundColor(if (timeAuto) Color.rgb(142, 68, 173) else Color.rgb(99, 110, 114))
+        autoZoomBtn.text = if (zoomAuto) "AUTO ZOOM: ON" else "AUTO ZOOM: OFF"
+        autoZoomBtn.setBackgroundColor(if (zoomAuto) Color.rgb(211, 84, 0) else Color.rgb(99, 110, 114))
     }
 
     private fun doStop() {
         running = false
         ms = 0
+        ts = 0
         setCirclesTouchable(true)
         statusTv.text = "Stopped."
     }
@@ -627,7 +725,10 @@ class OverlayService : Service() {
 
     private fun setCirclesTouchable(touchable: Boolean) {
         val f = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        val pairs = listOf(Pair(buyView, buyLp), Pair(sellView, sellLp), Pair(mktView, mktLp))
+        val pairs = listOf(
+            Pair(buyView, buyLp), Pair(sellView, sellLp), Pair(mktView, mktLp),
+            Pair(timeView, timeLp), Pair(zoomView, zoomLp)
+        )
         for ((v, p) in pairs) {
             p.flags = if (touchable) p.flags and f.inv() else p.flags or f
             wm.updateViewLayout(v, p)
@@ -698,7 +799,8 @@ class OverlayService : Service() {
     }
 
     private fun say(s: String) {
-        ui.post { statusTv.text = s }
+        val tag = CandleClock.tag(System.currentTimeMillis())
+        ui.post { statusTv.text = "$tag $s" }
     }
 
     // ---------------------------------------------------------------- loops
@@ -714,8 +816,15 @@ class OverlayService : Service() {
                 val b = rect(buyView, dp(6))
                 val s = rect(sellView, dp(6))
                 val p = rect(panel, dp(4))
+                val z = rect(zoomView, dp(4))
+                val mk = rect(mktView, dp(4))
+                val tm = rect(timeView, dp(4))
                 circleRects = listOf(b, s)
-                masks = listOf(b, s, p)
+                // OCR masks: not the MKT / TIME circles - they sit on text we need (market name, time value)
+                masks = listOf(b, s, p, z)
+                pixMasks = listOf(b, s, p, z, mk, tm)
+                zoomCx = z.centerX()
+                zoomCy = z.centerY()
             } catch (_: Throwable) {
             }
             ui.postDelayed(this, 500)
@@ -729,7 +838,7 @@ class OverlayService : Service() {
             } catch (t: Throwable) {
                 say("Error: ${t.javaClass.simpleName}")
             }
-            worker?.postDelayed(this, 250)
+            worker?.postDelayed(this, TICK_MS)
         }
     }
 
@@ -766,11 +875,14 @@ class OverlayService : Service() {
         var bottom = (h * 0.75f).toInt()
         val ct = circleRects.filter { it.centerY() > h * 0.5f }.minOfOrNull { it.top }
         if (ct != null) bottom = minOf(bottom, ct - 4)
+        // the order panel (Time / Amount boxes) starts ~5.5% of the screen above the time value
+        val tb = si?.tradeBox
+        if (tb != null && tb.top > h * 0.5f) bottom = minOf(bottom, tb.top - (h * 0.055f).toInt())
         if (bottom - top < h * 0.2f) {
             top = (h * 0.12f).toInt()
             bottom = (h * 0.75f).toInt()
         }
-        return CandleReader.read(f.bytes, f.stride, 0, top, right, bottom, masks)
+        return CandleReader.read(f.bytes, f.stride, 0, top, right, bottom, pixMasks)
     }
 
     private fun priceOf(c: List<Candle>): Double {
@@ -781,6 +893,7 @@ class OverlayService : Service() {
 
     private fun stopRun(msg: String) {
         running = false
+        ts = 0
         ui.post {
             setCirclesTouchable(true)
             statusTv.text = msg
@@ -1039,6 +1152,273 @@ class OverlayService : Service() {
         else say("Checking ${si.pair ?: msNew ?: "new market"} (Q${lastQuality})...")
     }
 
+
+    // ---------------------------------------------------------------- trade time (TIME circle)
+
+    private val presets = intArrayOf(3, 15, 30, 60, 180, 300, 1800, 3600, 14400)
+
+    private fun snap(sec: Int): Int {
+        var best = presets[0]
+        var bd = Double.MAX_VALUE
+        for (p in presets) {
+            val d = Math.abs(Math.log(sec.coerceAtLeast(1).toDouble() / p))
+            if (d < bd) {
+                bd = d
+                best = p
+            }
+        }
+        return best
+    }
+
+    private fun fmtSec(sec: Int): String = when {
+        sec < 60 -> "S$sec"
+        sec < 3600 -> "M${sec / 60}"
+        else -> "H${sec / 3600}"
+    }
+
+    /** Trade time that fits the decision: instinct = short, trend ride = longer, classic setup = one candle. */
+    private fun wantFor(d: Decision?, tf: Int): Int {
+        if (tradeSetting > 0) return snap(tradeSetting)
+        val raw = when {
+            d == null -> tf.toDouble()
+            d.gut -> tf * 0.5
+            d.ride -> tf * 1.5
+            else -> tf.toDouble()
+        }
+        return snap(Math.round(raw).toInt().coerceIn(15, 300))
+    }
+
+    private fun timeAutoOk(now: Long): Boolean = timeAuto && !demo && TapService.ready() && now >= timeBrokenUntil
+
+    /** The trade time this decision is judged and result-checked with. */
+    private fun tsecFor(d: Decision?, tf: Int, now: Long): Int =
+        if (timeAuto && (demo || timeAutoOk(now))) wantFor(d, tf) else tradeSecs()
+
+    private fun startTimeSet(want: Int, now: Long) {
+        ts = 1
+        tsAt = now
+        tsTarget = want
+        tsChosen = 0
+        tsTries = 0
+        tsClose = 0
+        tsCloseOnly = false
+        lastTsStart = now
+        streak = 0
+        lastSide = 0
+        say("Setting trade time ${fmtSec(want)}...")
+    }
+
+    private fun startPickerClose(now: Long) {
+        ts = 4
+        tsAt = now
+        tsClose = 0
+        tsCloseOnly = true
+        tsChosen = 0
+        say("Closing the trade-time picker...")
+    }
+
+    private fun timeFail(msg: String, now: Long) {
+        ts = 0
+        timeFails++
+        if (timeFails >= 2) {
+            timeBrokenUntil = now + 300000L
+            say("TIME circle not working ($msg). Using the time shown in the app for 5 min - put the TIME circle on the time box, then STOP/START.")
+        } else {
+            say("Trade time not set: $msg (retrying later)")
+        }
+    }
+
+    private fun frameReady(f: Frame, now: Long) = now >= tsAt && (f.ts >= tsAt || now >= tsAt + 2000L)
+
+    private fun timeStep(f: Frame, now: Long) {
+        when (ts) {
+            1 -> {
+                if (now < tsAt) return
+                tapCircle(timeView)
+                ts = 2
+                tsAt = now + 800L
+            }
+            2 -> {
+                if (!frameReady(f, now)) return
+                readScreen(f, false)
+                val si = info ?: return
+                if (!si.pickerOpen) {
+                    tsTries++
+                    if (tsTries >= 3) {
+                        timeFail("the picker did not open", now)
+                        return
+                    }
+                    ts = 1
+                    tsAt = now + 150L
+                    return
+                }
+                var key = tsTarget
+                if (si.chips[key] == null) {
+                    key = si.chips.keys.minByOrNull { Math.abs(Math.log(it.toDouble() / tsTarget)) } ?: run {
+                        timeFail("no time buttons found", now)
+                        return
+                    }
+                }
+                val box = si.chips[key]!!
+                tsChosen = key
+                TapService.tap(box.centerX().toFloat(), box.centerY().toFloat())
+                ts = 3
+                tsAt = now + 800L
+            }
+            3 -> {
+                if (!frameReady(f, now)) return
+                readScreen(f, false)
+                val si = info ?: return
+                val shown = si.tradeSec
+                if (shown > 0 && shown != tsChosen) {
+                    tsTries++
+                    if (tsTries >= 3) {
+                        timeFail("the box shows ${shown}s, wanted ${tsChosen}s", now)
+                        return
+                    }
+                    ts = 2
+                    tsAt = now
+                    return
+                }
+                autoTradeSec = tsChosen          // verified, or the box is hidden under the circle: trust the tap
+                timeFails = 0
+                ts = 4
+                tsAt = now
+                tsClose = 0
+            }
+            4 -> {
+                if (!frameReady(f, now)) return
+                readScreen(f, false)
+                val si = info ?: return
+                if (!si.pickerOpen) {
+                    ts = 0
+                    if (tsCloseOnly) say("Picker closed.") else say("Trade time ${fmtSec(tsChosen)} set")
+                    return
+                }
+                when (tsClose) {
+                    0 -> tapCircle(timeView)
+                    1 -> TapService.tap(f.w * 0.5f, f.h * 0.30f)
+                    2 -> TapService.tap(f.w * 0.5f, f.h * 0.22f)
+                    else -> {
+                        timeFail("could not close the picker", now)
+                        return
+                    }
+                }
+                tsClose++
+                tsAt = now + 800L
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- zoom (ZOOM circle = pinch centre)
+
+    private fun doPinch(out: Boolean, ratio: Float): Boolean {
+        val cx = zoomCx.toFloat()
+        val cy = zoomCy.toFloat()
+        val a = minOf(dp(110).toFloat(), cx - 24f, capW - 24f - cx).coerceAtLeast(dp(40).toFloat())
+        val r = ratio.coerceIn(1.3f, 2.6f)
+        val small = maxOf(dp(16).toFloat(), a / r)
+        val together = out != zoomInvert        // fingers together = zoom out (unless this chart is inverted)
+        return if (together) TapService.pinch(cx, cy, a, small, 380L) else TapService.pinch(cx, cy, small, a, 380L)
+    }
+
+    /** True while a pinch is under way / settling: no trading in that time. */
+    private fun autoZoom(n: Int, pitch: Float, now: Long): Boolean {
+        if (!zoomAuto || !TapService.ready()) return false
+        if (!zoomChecked && now >= zoomSettleUntil) {
+            zoomChecked = true
+            if (zoomPrevN > 0 && n > 0) {
+                val grew = n > zoomPrevN * 1.12f
+                val shrank = n < zoomPrevN * 0.88f
+                if ((zoomLastOut && shrank) || (!zoomLastOut && grew)) {
+                    zoomInvert = !zoomInvert
+                    say("Pinch went the wrong way - direction flipped for this chart.")
+                }
+            }
+        }
+        if (now < zoomSettleUntil) return true
+        if (now < zoomPauseUntil || n <= 0) return false
+        val tooFew = n < ZOOM_MIN
+        val tooMany = n > ZOOM_MAX || (pitch in 0.5f..5.5f)
+        if (!tooFew && !tooMany) {
+            zoomTries = 0
+            return false
+        }
+        if (zoomTries >= 4) {
+            zoomTries = 0
+            zoomPauseUntil = now + 30000L
+            say("Zoom: could not reach a good level, leaving it ($n candles).")
+            return false
+        }
+        zoomTries++
+        val out = tooFew
+        val ratio = if (out) ZOOM_TARGET / n else n / ZOOM_TARGET
+        if (!doPinch(out, ratio)) return false
+        zoomPrevN = n
+        zoomLastOut = out
+        zoomChecked = false
+        zoomSettleUntil = now + 1500L
+        say("Zoom ${if (out) "OUT" else "IN"} ($n candles now, want $ZOOM_MIN-$ZOOM_MAX)...")
+        return true
+    }
+
+    /** Lets a gesture pass through our own circles while the bot is stopped. */
+    private fun passThrough(block: () -> Unit) {
+        val wasRunning = running
+        if (!wasRunning) setCirclesTouchable(false)
+        block()
+        if (!wasRunning) ui.postDelayed({ if (!running) setCirclesTouchable(true) }, 900L)
+    }
+
+    private fun manualZoom(out: Boolean) {
+        if (!TapService.ready()) {
+            statusTv.text = "Zoom needs the accessibility service ON (Settings > Accessibility > PatientTrader)."
+            return
+        }
+        zoomPrevN = 0
+        passThrough { ui.postDelayed({ doPinch(out, 1.7f) }, 250L) }
+        statusTv.text = "Pinch ${if (out) "OUT (more candles)" else "IN (fewer candles)"} around the ZOOM circle."
+    }
+
+    private fun manualSetTime() {
+        if (!TapService.ready()) {
+            statusTv.text = "Needs the accessibility service ON."
+            return
+        }
+        if (running) {
+            statusTv.text = "Press STOP first (the bot sets the time by itself while running)."
+            return
+        }
+        val want = wantFor(null, CandleClock.tfSec)
+        setCirclesTouchable(false)          // taps must pass through our circles
+        ui.postDelayed({
+            startTimeSet(want, System.currentTimeMillis())
+            manualTimeLoop()
+        }, 250L)
+    }
+
+    private fun manualTimeLoop() {
+        worker?.postDelayed({
+            if (running) {
+                ts = 0
+                return@postDelayed
+            }
+            if (ts == 0) {
+                ui.post { if (!running) setCirclesTouchable(true) }
+                return@postDelayed
+            }
+            val f = grab()
+            if (f != null) {
+                try {
+                    timeStep(f, System.currentTimeMillis())
+                } catch (_: Throwable) {
+                    ts = 0
+                }
+            }
+            manualTimeLoop()
+        }, 200L)
+    }
+
     private fun showInfo(si: ScreenInfo?) {
         val tf = CandleClock.tfSec
         val into = CandleClock.into(System.currentTimeMillis()) / 1000
@@ -1048,7 +1428,12 @@ class OverlayService : Service() {
         val bal = if (balance > 0) " | ${String.format("%,.2f", balance)}" else ""
         val last = if (lastAct.isNotEmpty()) " | $lastAct" else ""
         val strict = if (bump > 0f) " | +${"%.1f".format(bump)}" else ""
-        val t = "TF ${tf}s [${CandleClock.source}, $sync] candle ${into}s | $mk$po | Q$lastQuality | W$wins L$losses$bal$strict$last"
+        val intoD = CandleClock.into(System.currentTimeMillis()) / 100 / 10.0
+        val clk = if (CandleClock.lastClockSec >= 0) " clk ${CandleClock.lastClockText}" else ""
+        val cdn = if (CandleClock.lastCountdown >= 0) " cd${CandleClock.lastCountdown}s" else ""
+        val dr = CandleClock.driftMs?.let { " Δ${String.format("%+.1f", it / 1000.0)}s" } ?: ""
+        val exp = if (autoTradeSec > 0) " | exp ${fmtSec(autoTradeSec)}" else ""
+        val t = "TF ${tf}s [${CandleClock.source}, $sync] candle ${intoD}s$clk$cdn$dr | $mk$po$exp | Q$lastQuality | W$wins L$losses$bal$strict$last"
         ui.post {
             infoTv.text = t
             headerTv.text = hdr()
@@ -1072,6 +1457,12 @@ class OverlayService : Service() {
             return
         }
 
+        // ---- setting the trade time: nothing else happens until the picker is done and closed ----
+        if (ts != 0) {
+            timeStep(f, now)
+            return
+        }
+
         // ---- screen understanding (OCR): gentle cadence, never while a decision is confirming ----
         val inWin = CandleClock.synced && CandleClock.into(now) < entryEndMs(tf) + 1000
         val pt0 = pending
@@ -1082,6 +1473,20 @@ class OverlayService : Service() {
             readScreen(f, fresh)
         }
         val si = info
+
+        // ---- what is on the screen right now? the chart may be covered ----
+        if (si != null && si.pickerOpen) {
+            if (!demo && TapService.ready() && pending == null) {
+                startPickerClose(now)
+            } else {
+                say("Trade-time picker is covering the chart - close it (or wait for the trade to end).")
+            }
+            return
+        }
+        if (si != null && ms == 0 && listRows(si, f.h).size >= 3) {
+            say("Market list is open - waiting for the chart.")
+            return
+        }
 
         val candles = readCandles(f, si)
         lastPitch = CandleReader.pitch(candles)
@@ -1101,6 +1506,33 @@ class OverlayService : Service() {
         }
         noCandlesSince = 0L
 
+        // ---- frames must be live: never decide on an old picture ----
+        if (now - f.ts > STALE_FRAME_MS) {
+            streak = 0
+            lastSide = 0
+            say("Screen frame is ${(now - f.ts) / 1000}s old - waiting for a live picture.")
+            return
+        }
+
+        // ---- zoom the chart until enough candles are readable (pinch around the ZOOM circle) ----
+        if (pending == null && !inWin && streak == 0) {
+            if (autoZoom(candles.size, lastPitch, now)) return
+        } else if (now < zoomSettleUntil) {
+            return
+        }
+
+        // ---- pre-set the usual trade time between candles so a trade never waits for the picker ----
+        if (timeAutoOk(now) && pending == null && now >= cooldownUntil && CandleClock.synced && !inWin &&
+            tf >= 20 && now - lastTsStart > 8000L
+        ) {
+            val into0 = CandleClock.into(now)
+            val classic = wantFor(null, tf)
+            if (into0 > entryEndMs(tf) + 1500L && into0 < tf * 1000L - 4500L && autoTradeSec != classic) {
+                startTimeSet(classic, now)
+                return
+            }
+        }
+
         val slotNow = CandleClock.slot(now)
         if (slotNow != slotId) {
             slotId = slotNow
@@ -1111,10 +1543,10 @@ class OverlayService : Service() {
         }
         Gut.observe(slotNow, now, candles.last().close)
         val prm = modes[modeIdx]
-        val tsec = tradeSecs()
+        val tsec0 = tsecFor(null, tf, now)
         val base = Strategy.decide(candles, prm, bump)
         // gut (always on): judges the live candle now; picky after losses and for long trade times
-        var d = Gut.feel(candles, base, prm, bump, now, lossStreak, tsec)
+        var d = Gut.feel(candles, base, prm, bump, now, lossStreak, tsec0)
 
         // ---- copy trading: professional providers only, still checked against the live chart ----
         if (copyOn) {
@@ -1169,6 +1601,7 @@ class OverlayService : Service() {
 
         val name = if (d.side > 0) "BUY" else "SELL"
         val tfMs = tf * 1000L
+        val tsec = tsecFor(d, tf, now)
         val tsMs = tsec * 1000L
         val into = CandleClock.into(now)
         // entry window: live decisions may fire any time in the candle, but only while enough of the
@@ -1186,9 +1619,12 @@ class OverlayService : Service() {
         if (d.side == lastSide) streak++ else {
             lastSide = d.side
             streak = 1
+            streakSince = now
         }
-        val needStreak = if (d.names.any { it.startsWith("Gut") }) 2 else 3
-        if (streak < needStreak) {
+        // confirmation is measured in time, not ticks, so a faster loop does not make it less careful
+        val isGut = d.names.any { it.startsWith("Gut") }
+        val needMs = (if (isGut) 350L else 450L) + (1 - modeIdx) * 150L
+        if (streak < 2 || now - streakSince < needMs) {
             say("$name confirming... ${d.reason}")
             return
         }
@@ -1215,6 +1651,15 @@ class OverlayService : Service() {
             say("$name skipped: payout ${po}% is too low")
             return
         }
+        // trade time must match this decision before the tap (LIVE + AUTO TIME)
+        if (timeAutoOk(now) && autoTradeSec != tsec) {
+            if (hi - into < 3000L) {
+                say("$name setup: not enough candle left to change the time to ${fmtSec(tsec)} - skipped")
+                return
+            }
+            startTimeSet(tsec, now)
+            return
+        }
         tradesDone++
         lastTradeSlot = slot
         slotTrades++
@@ -1235,7 +1680,8 @@ class OverlayService : Service() {
             return
         }
         pending = Pending(d.side, Double.NaN, balance, true, checkAt, d.names, slot)
-        val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date(now))
+        val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date(now)) +
+            " @" + (into / 1000) + "s/" + tf + "s"
         ui.post {
             val v = if (d.side > 0) buyView else sellView
             val loc = IntArray(2)
@@ -1268,6 +1714,8 @@ class OverlayService : Service() {
         try { wm.removeView(buyView) } catch (_: Throwable) {}
         try { wm.removeView(sellView) } catch (_: Throwable) {}
         try { wm.removeView(mktView) } catch (_: Throwable) {}
+        try { wm.removeView(timeView) } catch (_: Throwable) {}
+        try { wm.removeView(zoomView) } catch (_: Throwable) {}
         CopyFeed.stop()
         try { vDisplay?.release() } catch (_: Throwable) {}
         try { reader?.close() } catch (_: Throwable) {}

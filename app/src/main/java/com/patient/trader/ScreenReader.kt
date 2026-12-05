@@ -37,6 +37,11 @@ class ScreenInfo {
     var axisTimes: List<Pair<Int, Int>> = emptyList()   // (x, minute of day)
     var assets: List<Asset> = emptyList()
     var textCount = 0
+    var tradeBox: Rect? = null  // where the trade-time value sits in the order panel
+    var countdownBox: Rect? = null
+    var chips: Map<Int, Rect> = emptyMap()   // time-picker preset buttons: seconds -> box (S15 -> 15, M1 -> 60 ...)
+    var pickerOpen = false      // the trade-time picker is covering the chart
+    var clockText = ""          // server clock as read, e.g. 17:30:11
 }
 
 object ScreenReader {
@@ -49,6 +54,7 @@ object ScreenReader {
     private val rePct = Regex("""(\d{2,3})\s*%""")
     private val reTf = Regex("""([SMH])(\d{1,2})""")
     private val reBal = Regex("""\d{1,3}(,\d{3})*\.\d{2}""")
+    private val reTwo = Regex("[0-9]{2}")
     private val rePrice = Regex("""\d{1,5}\.\d{2,5}""")
 
     private class Ocr(val lines: List<Line>, val tokens: List<Line>)
@@ -121,6 +127,40 @@ object ScreenReader {
             break
         }
 
+        // ---- trade-time picker: a row of S3 S15 S30 M1 ... buttons. Those must never be mistaken
+        // for the chart's timeframe label, and while it is open the chart is partly covered.
+        val chipMap = HashMap<Int, Rect>()
+        val chipCand = toks.filter {
+            val c = it.box.centerY()
+            c > h * 0.3f && c < h * 0.92f && reTf.matchEntire(it.text.uppercase()) != null
+        }
+        for (a in chipCand) {
+            val row = chipCand.filter { abs(it.box.centerY() - a.box.centerY()) <= 14 }
+            if (row.size >= 4) {
+                for (t in row) {
+                    val m = reTf.matchEntire(t.text.uppercase()) ?: continue
+                    val n = m.groupValues[2].toInt()
+                    val sec = when (m.groupValues[1]) { "S" -> n; "M" -> n * 60; else -> n * 3600 }
+                    chipMap[sec] = t.box
+                }
+                break
+            }
+        }
+        // the trade-time picker also shows a 00 : 00 : 03 spinner right above the buttons; a plain
+        // chart-timeframe menu has none, so it is not mistaken for it
+        if (chipMap.size >= 4) {
+            val rowY = chipMap.values.map { it.centerY() }.average().toInt()
+            val spin = toks.count {
+                val c = it.box.centerY()
+                c in (rowY - 300)..(rowY - 30) && (it.text.trim() == ":" || reTwo.matches(it.text.trim()))
+            }
+            if (spin < 3) chipMap.clear()
+        }
+        si.chips = chipMap
+        si.pickerOpen = chipMap.size >= 4
+        val chipBoxes = chipMap.values.toList()
+        val tfCands = ArrayList<Pair<Int, Rect>>()
+
         var bal = -1.0
         var left = Int.MAX_VALUE
         val axisPts = ArrayList<Pair<Double, Double>>()
@@ -143,8 +183,13 @@ object ScreenReader {
                 val mm = mc.groupValues[2].toInt()
                 val ss = mc.groupValues[3].toInt()
                 if (hh < 24 && mm < 60 && ss < 60) {
-                    if (cy < h * 0.35f && si.serverSec < 0) si.serverSec = hh * 3600 + mm * 60 + ss
-                    else if (cy > h * 0.6f && cy < h * 0.92f && si.tradeSec == 0) si.tradeSec = hh * 3600 + mm * 60 + ss
+                    if (cy < h * 0.35f && si.serverSec < 0) {
+                        si.serverSec = hh * 3600 + mm * 60 + ss
+                        si.clockText = s
+                    } else if (cy > h * 0.6f && cy < h * 0.92f && si.tradeSec == 0) {
+                        si.tradeSec = hh * 3600 + mm * 60 + ss
+                        si.tradeBox = t.box
+                    }
                 }
                 continue
             }
@@ -158,20 +203,22 @@ object ScreenReader {
                         if (a < 24) times.add(Pair(cx, a * 60 + b))
                     } else if (cx > w * 0.45f && cy > h * 0.15f && cy < h * 0.75f && a < 60 && si.countdown < 0) {
                         si.countdown = a * 60 + b
+                        si.countdownBox = t.box
                     }
                 }
                 continue
             }
 
             val tf = reTf.matchEntire(t.text.uppercase())
-            if (tf != null && cx > w * 0.45f && cy > h * 0.15f && cy < h * 0.75f && si.labelTf == 0) {
+            if (tf != null && cx > w * 0.45f && cy > h * 0.15f && cy < h * 0.75f) {
+                if (chipBoxes.any { it === t.box }) continue      // picker button, not the chart label
                 val n = tf.groupValues[2].toInt()
                 val sec = when (tf.groupValues[1]) {
                     "S" -> n
                     "M" -> n * 60
                     else -> n * 3600
                 }
-                if (STD.contains(sec)) si.labelTf = sec
+                if (STD.contains(sec) || sec == 3) tfCands.add(Pair(sec, t.box))
                 continue
             }
 
@@ -189,6 +236,26 @@ object ScreenReader {
                     if (t.box.left < left) left = t.box.left
                 }
             }
+        }
+
+        // chart timeframe label = the S30 / M1 text that sits right above the candle countdown
+        run {
+            val cd = si.countdownBox
+            var best: Pair<Int, Rect>? = null
+            if (cd != null) {
+                var bd = Int.MAX_VALUE
+                for (c in tfCands) {
+                    val dx = abs(c.second.centerX() - cd.centerX())
+                    val dy = cd.centerY() - c.second.centerY()
+                    if (dx <= 90 && dy in -10..90 && dx + abs(dy) < bd) {
+                        bd = dx + abs(dy)
+                        best = c
+                    }
+                }
+            } else if (!si.pickerOpen) {
+                best = tfCands.firstOrNull()
+            }
+            if (best != null && STD.contains(best.first)) si.labelTf = best.first
         }
 
         si.balance = bal

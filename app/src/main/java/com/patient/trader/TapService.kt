@@ -41,6 +41,33 @@ class TapService : AccessibilityService() {
             return true
         }
 
+        /**
+         * Two-finger horizontal pinch around (cx, cy). half0 / half1 = distance of each finger from the
+         * centre at the start / end. half1 < half0 = fingers come together (ZOOM OUT: more candles),
+         * half1 > half0 = fingers spread (ZOOM IN: fewer, bigger candles).
+         */
+        fun pinch(cx: Float, cy: Float, half0: Float, half1: Float, durMs: Long, done: ((Boolean) -> Unit)? = null): Boolean {
+            val s = instance ?: return false
+            val l = Path()
+            l.moveTo(cx - half0, cy)
+            l.lineTo(cx - half1, cy)
+            val r = Path()
+            r.moveTo(cx + half0, cy)
+            r.lineTo(cx + half1, cy)
+            val g = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(l, 0, durMs))
+                .addStroke(GestureDescription.StrokeDescription(r, 0, durMs))
+                .build()
+            s.main.post {
+                val ok = s.dispatchGesture(g, object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) { done?.invoke(true) }
+                    override fun onCancelled(gestureDescription: GestureDescription?) { done?.invoke(false) }
+                }, null)
+                if (!ok) done?.invoke(false)
+            }
+            return true
+        }
+
         fun back(): Boolean {
             val s = instance ?: return false
             return s.performGlobalAction(GLOBAL_ACTION_BACK)
