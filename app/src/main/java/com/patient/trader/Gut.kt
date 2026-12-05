@@ -67,7 +67,7 @@ object Gut {
 
     /** Checks an outside signal (copy trading) against the live chart with the same safety rules. */
     fun confirm(candles: List<Candle>, side: Int, reason: String, names: List<String>, p: Params, now: Long): Decision {
-        if (candles.size < 30) return Decision(0, "Copy: learning chart")
+        if (candles.size < MIN_CANDLES) return Decision(0, "Copy: learning chart")
         val q = MarketQuality.assess(candles)
         if (q.block || q.score < p.minQuality) return Decision(0, "Copy skipped: ${q.reason}", q.score)
         val c = candles.dropLast(1)
@@ -89,7 +89,7 @@ object Gut {
         lossStreak: Int,
         tsec: Int
     ): Decision {
-        if (candles.size < 30) return base
+        if (candles.size < MIN_CANDLES) return base
         val q = MarketQuality.assess(candles)
         if (q.block || q.score < p.minQuality) return base
 

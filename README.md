@@ -44,3 +44,7 @@ download `PatientTrader-debug-apk` from the run's Artifacts.
 - **Gut always on, faster:** scan every 0.25 s, new "Gut push" instinct (fast one-way move, e.g. price dropping fast, with room to run). Instinct entries get pickier after losses and for long trade times (60 s+ needs higher-timeframe agreement); entries only happen while enough of the candle is left for the trade time.
 - **COPY (optional, off by default):** polls a feed URL you paste in `Copy feed URL` (JSON, see `CopyFeed.kt`), accepts only providers with a verified win rate >= 72% and >= 150 trades, and still runs every signal through the live-chart, quality, payout and candle-discipline checks. No provider is bundled: you must supply a feed you trust.
 - **Compact view:** HIDE (or tap the title line) leaves only the title line and the report log; the small red square stops the bot. Tap the title again to bring the menu back. BUY/SELL circles shrink while hidden.
+
+## v3.1
+- **Any zoom:** needs only 22 candles on screen (was 30, so a zoomed-in chart showing 28 was stuck on "Learning chart 28/30"). ADX shortens its period automatically on short charts, and the flat/size filters no longer assume one zoom level.
+- **COPY:** shows `COPY: NO PROVIDER` and cannot be switched on until a professional provider (verified win rate >= 72%, >= 150 trades) is available from a source in `CopyFeed.BUILTIN_SOURCES` (empty: no verifiable provider exists yet) or the optional feed URL box. When one appears the button turns green and can be switched on.

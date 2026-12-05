@@ -16,41 +16,64 @@ class CopySignal(
 )
 
 /**
- * Copy-trading input. It polls a signal feed URL that YOU supply (JSON) once a second and only
- * accepts signals from providers that pass the "professional" filter (verified win rate and number
- * of trades are required in the feed). Accepted signals are never traded blindly: OverlayService
- * still checks them against the live chart, market quality, payout, loss limit and candle rules.
+ * Copy-trading input.
  *
- * Feed format - a JSON array (or {"signals":[...]}) of objects:
+ * A background scout watches every signal source for a PROFESSIONAL provider (verified win rate and
+ * number of trades are required). Until one is available the COPY button shows "NO PROVIDER" and
+ * cannot be switched on. Accepted signals are never traded blindly: OverlayService still checks them
+ * against the live chart, market quality, payout, loss limit and candle rules.
+ *
+ * [BUILTIN_SOURCES] is the list of feeds bundled with the app. It is EMPTY on purpose: no public,
+ * verifiable professional feed for Quotex/OTC binary options exists that we could confirm, and we do
+ * not invent one. Add a feed URL here (or in the optional 'Copy feed URL' box) when a trustworthy
+ * provider exists. Feed format - a JSON array (or {"signals":[...],"providers":[...]}):
  *   {"id":"123","pair":"CHF/JPY OTC","side":"buy" | "sell" (or call/put/up/down),
  *    "provider":"name","winRate":78,"trades":420,"ts":1700000000000}
- * "ts" is optional (seconds or milliseconds); without it the arrival time is used.
  */
 object CopyFeed {
-    @Volatile var url = ""
+    val BUILTIN_SOURCES: List<String> = emptyList()
+
+    @Volatile var url = ""                 // optional extra source typed by the user
     @Volatile var minWin = 72
     @Volatile var minTrades = 150
     @Volatile var maxAgeMs = 4000L
-    @Volatile var status = "off"
+    @Volatile var status = "no provider"
 
-    @Volatile private var enabled = false
+    @Volatile private var running = false
     @Volatile private var latest: CopySignal? = null
+    @Volatile private var proName: String? = null
+    @Volatile private var proAt = 0L
     private val seen = LinkedHashSet<String>()
     private var thread: Thread? = null
 
     private fun normPair(s: String): String = s.uppercase().filter { it in 'A'..'Z' }
 
+    private fun sources(): List<String> {
+        val u = url.trim()
+        return (BUILTIN_SOURCES + (if (u.isNotEmpty()) listOf(u) else emptyList())).distinct()
+    }
+
+    /** Name of a verified professional provider seen in the last 2 minutes, or null = no provider. */
+    fun provider(): String? {
+        val n = proName ?: return null
+        return if (System.currentTimeMillis() - proAt < 120000L) n else null
+    }
+
+    /** Starts the background scout (safe to call many times). */
     @Synchronized
     fun start() {
-        if (enabled) return
-        enabled = true
-        status = "starting"
+        if (running) return
+        running = true
         val t = Thread {
-            while (enabled) {
-                pollOnce()
-                try {
-                    Thread.sleep(1000)
-                } catch (_: InterruptedException) {
+            while (running) {
+                val src = sources()
+                if (src.isEmpty()) {
+                    status = "no provider"
+                    sleepMs(5000)
+                } else {
+                    for (u in src) pollOnce(u)
+                    if (provider() == null) status = "no professional provider"
+                    sleepMs(1000)
                 }
             }
         }
@@ -59,13 +82,19 @@ object CopyFeed {
         thread = t
     }
 
+    private fun sleepMs(ms: Long) {
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+        }
+    }
+
     @Synchronized
     fun stop() {
-        enabled = false
+        running = false
         thread?.interrupt()
         thread = null
         latest = null
-        status = "off"
     }
 
     @Synchronized
@@ -74,12 +103,7 @@ object CopyFeed {
         seen.clear()
     }
 
-    private fun pollOnce() {
-        val u = url
-        if (u.isBlank()) {
-            status = "no feed URL"
-            return
-        }
+    private fun pollOnce(u: String) {
         var c: HttpURLConnection? = null
         try {
             c = URL(u).openConnection() as HttpURLConnection
@@ -87,7 +111,7 @@ object CopyFeed {
             c.readTimeout = 2000
             val body = c.inputStream.bufferedReader().use { it.readText() }
             parse(body, System.currentTimeMillis())
-            status = "ok"
+            status = if (provider() != null) "provider ok" else "no professional provider"
         } catch (_: Throwable) {
             status = "feed error"
         } finally {
@@ -106,33 +130,55 @@ object CopyFeed {
         return if (n > 0) 1 else if (n < 0) -1 else 0
     }
 
+    private fun isPro(o: JSONObject): Boolean =
+        o.optInt("winRate", 0) >= minWin && o.optInt("trades", 0) >= minTrades
+
     @Synchronized
     private fun parse(body: String, now: Long) {
         val txt = body.trim()
-        val arr: JSONArray = if (txt.startsWith("[")) JSONArray(txt)
-        else JSONObject(txt).optJSONArray("signals") ?: return
+        var arr: JSONArray? = null
+        if (txt.startsWith("[")) {
+            arr = JSONArray(txt)
+        } else {
+            val root = JSONObject(txt)
+            arr = root.optJSONArray("signals")
+            val provs = root.optJSONArray("providers")
+            if (provs != null) {
+                for (i in 0 until provs.length()) {
+                    val o = provs.optJSONObject(i) ?: continue
+                    if (isPro(o)) {
+                        proName = o.optString("name", o.optString("provider", "pro"))
+                        proAt = now
+                    }
+                }
+            }
+        }
+        if (arr == null) return
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             val side = sideOf(o)
             val pair = o.optString("pair", "")
             if (side == 0 || pair.isBlank()) continue
-            val win = o.optInt("winRate", 0)
-            val trades = o.optInt("trades", 0)
-            if (win < minWin || trades < minTrades) continue          // not a proven professional
+            if (!isPro(o)) continue                                   // not a proven professional
+            val provider = o.optString("provider", "pro")
+            proName = provider
+            proAt = now
             var ts = o.optLong("ts", 0L)
             if (ts in 1..9_999_999_999L) ts *= 1000L
             val arrived = if (ts > 0L) ts else now
             val age = now - arrived
             if (age > maxAgeMs || age < -3000L) continue
-            val provider = o.optString("provider", "pro")
             val id = o.optString("id", "$provider-$pair-$arrived")
             if (!seen.add(id)) continue
             while (seen.size > 200) seen.remove(seen.first())
-            latest = CopySignal(id, pair, side, provider, win, trades, arrived)
+            latest = CopySignal(
+                id, pair, side, provider,
+                o.optInt("winRate", 0), o.optInt("trades", 0), arrived
+            )
         }
     }
 
-    /** Returns the newest fresh signal for the market on screen (or null). It stays available until it ages out. */
+    /** Newest fresh signal for the market on screen (or null). It stays available until it ages out. */
     @Synchronized
     fun current(now: Long, screenPair: String?): CopySignal? {
         val s = latest ?: return null

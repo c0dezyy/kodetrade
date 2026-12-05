@@ -131,10 +131,12 @@ object Ind {
     }
 
     /** Wilder ADX series. Needs at least 2*p+2 candles, otherwise all zeros. */
-    fun adx(c: List<Candle>, p: Int = 14): FloatArray {
+    fun adx(c: List<Candle>, p0: Int = 14): FloatArray {
         val n = c.size
         val out = FloatArray(n)
-        if (n < 2 * p + 2) return out
+        // shorter period when fewer candles are visible (zoomed-in chart) so ADX still works
+        val p = minOf(p0, (n - 2) / 2)
+        if (p < 6) return out
         val tr = FloatArray(n)
         val pdm = FloatArray(n)
         val mdm = FloatArray(n)

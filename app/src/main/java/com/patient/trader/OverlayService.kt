@@ -540,22 +540,20 @@ class OverlayService : Service() {
             else "Auto market OFF: bot stops and asks you to change the market."
         }
         copyBtn.setOnClickListener {
+            readInputs()
+            val pro = CopyFeed.provider()
             if (copyOn) {
                 copyOn = false
-                CopyFeed.stop()
                 paintToggles()
                 statusTv.text = "Copy trade OFF."
+            } else if (pro == null) {
+                paintToggles()
+                statusTv.text = "No professional provider available right now - copy trade cannot be turned on yet."
             } else {
-                readInputs()
-                if (CopyFeed.url.isBlank()) {
-                    statusTv.text = "Copy trade needs a feed URL: press SHOW, paste it in 'Copy feed URL'."
-                    return@setOnClickListener
-                }
                 CopyFeed.clear()
                 copyOn = true
-                CopyFeed.start()
                 paintToggles()
-                statusTv.text = "Copy trade ON: pro providers only, every signal is still checked against the chart."
+                statusTv.text = "Copy trade ON: $pro (verified pro). Every signal is still checked against the chart."
             }
         }
         modeBtn.setOnClickListener {
@@ -574,13 +572,28 @@ class OverlayService : Service() {
         panelLp = params(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, dp(8), dp(80))
         wm.addView(panel, panelLp)
         makeDraggable(header, panel, panelLp) { toggleHide() }
+        CopyFeed.start()
+        ui.post(object : Runnable {
+            override fun run() {
+                paintToggles()
+                ui.postDelayed(this, 3000)
+            }
+        })
     }
 
     private fun paintToggles() {
         autoMktBtn.text = if (autoMkt) "AUTO MKT: ON" else "AUTO MKT: OFF"
         autoMktBtn.setBackgroundColor(if (autoMkt) Color.rgb(41, 128, 185) else Color.rgb(99, 110, 114))
-        copyBtn.text = if (copyOn) "COPY: ON" else "COPY: OFF"
-        copyBtn.setBackgroundColor(if (copyOn) Color.rgb(142, 68, 173) else Color.rgb(99, 110, 114))
+        val pro = CopyFeed.provider()
+        copyBtn.text = when {
+            copyOn && pro != null -> "COPY: ON ($pro)"
+            copyOn -> "COPY: ON (no provider)"
+            pro != null -> "COPY: OFF ($pro ready)"
+            else -> "COPY: NO PROVIDER"
+        }
+        copyBtn.setBackgroundColor(
+            if (copyOn) Color.rgb(142, 68, 173) else if (pro != null) Color.rgb(39, 174, 96) else Color.rgb(99, 110, 114)
+        )
     }
 
     private fun doStop() {

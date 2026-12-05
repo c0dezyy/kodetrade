@@ -4,6 +4,9 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
+/** Fewest candles on screen the bot needs. Low on purpose so any zoom level works (zoomed-in charts show ~25). */
+const val MIN_CANDLES = 22
+
 /** side: 1 = BUY, -1 = SELL, 0 = WAIT */
 data class Decision(
     val side: Int,
@@ -484,7 +487,7 @@ object Strategy {
     // ------------------------------------------------------------ decision
 
     private fun classic(candles: List<Candle>, p: Params, bump: Float): Decision {
-        if (candles.size < 30) return Decision(0, "Learning chart (${candles.size}/30 candles)")
+        if (candles.size < MIN_CANDLES) return Decision(0, "Learning chart (${candles.size}/$MIN_CANDLES candles)")
 
         val q = MarketQuality.assess(candles)
         if (q.block) return Decision(0, q.reason, q.score)
@@ -585,7 +588,7 @@ object Strategy {
      * candle that is forming right now moving with the trend (not reversing against it).
      */
     private fun trendRide(candles: List<Candle>, p: Params, bump: Float): Decision? {
-        if (candles.size < 30) return null
+        if (candles.size < MIN_CANDLES) return null
         val c = candles.dropLast(1)
         val forming = candles.last()
         val n = c.size
@@ -644,7 +647,7 @@ object Strategy {
 
     fun decide(candles: List<Candle>, p: Params, bump: Float = 0f): Decision {
         val cl = classic(candles, p, bump)
-        if (candles.size < 30) return cl
+        if (candles.size < MIN_CANDLES) return cl
         val q = MarketQuality.assess(candles)
         if (q.block || q.score < p.minQuality) return cl      // bad candles: never ride
         val ride = trendRide(candles, p, bump) ?: return cl

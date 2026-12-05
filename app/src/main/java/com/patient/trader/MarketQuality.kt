@@ -19,7 +19,7 @@ object MarketQuality {
         val ranges = recent.map { it.high - it.low }
         val sorted = ranges.sorted()
         val med = sorted[sorted.size / 2]
-        if (med < 3f) return Quality(5, true, "Candles too small / flat")
+        if (med < 2f) return Quality(5, true, "Candles too small / flat")
 
         val spikes = ranges.count { it > 2.5f * med }
         val recentSpike = closed.takeLast(3).any { it.high - it.low > 2.5f * med }
@@ -46,7 +46,7 @@ object MarketQuality {
         for (r in ranges) v += (r - mean) * (r - mean)
         val cv = if (mean <= 0f) 2f else sqrt(v / ranges.size) / mean
 
-        val sSize = if (med < 6f) 0.4f else if (med > 120f) 0.5f else 1f
+        val sSize = if (med < 4f) 0.5f else if (med > 220f) 0.6f else 1f
         val sSpike = (1f - spikes * 0.25f).coerceIn(0f, 1f)
         val sChop = (1f - (flipRatio - 0.5f) / 0.4f).coerceIn(0f, 1f)
         val sWick = (1f - (wick10 - 0.45f) / 0.3f).coerceIn(0f, 1f)
