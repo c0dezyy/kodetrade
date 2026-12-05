@@ -4,8 +4,11 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
-/** Fewest candles on screen the bot needs. Low on purpose so any zoom level works (zoomed-in charts show ~25). */
-const val MIN_CANDLES = 22
+/**
+ * Technical floor only (the maths cannot read a chart with 3 candles). Every indicator and strategy
+ * below shrinks its look-back to what is on screen, so any zoom level works, zoomed in or out.
+ */
+const val MIN_CANDLES = 8
 
 /** side: 1 = BUY, -1 = SELL, 0 = WAIT */
 data class Decision(
@@ -119,7 +122,8 @@ object Strategy {
         val p2 = c[n - 2]
         val p3 = c[n - 3]
         val price = last.close
-        val slope = (x.e21[n - 1] - x.e21[n - 6]) / (5f * x.atr)
+        val sk = minOf(5, n - 1)
+        val slope = (x.e21[n - 1] - x.e21[n - 1 - sk]) / (sk * x.atr)
         val b = body(last)
         val r = x.rsi[n - 1]
         if (x.e9[n - 1] > x.e21[n - 1] && x.swingHigh - price > 0.8f * x.atr) {
@@ -276,9 +280,9 @@ object Strategy {
     private fun donchianBreakout(x: Ctx): Vote? {
         val c = x.c
         val n = c.size
-        if (n < 14) return null
+        if (n < 6) return null
         val last = c[n - 1]
-        val prev = c.subList(n - 11, n - 1)
+        val prev = c.subList(maxOf(0, n - 11), n - 1)
         val hh = prev.maxOf { it.high }
         val ll = prev.minOf { it.low }
         if (x.adx[n - 1] < 18f || body(last) < 0.7f * x.atr) return null
@@ -290,7 +294,8 @@ object Strategy {
     private fun heikinAshi(x: Ctx): Vote? {
         val c = x.c
         val n = c.size
-        val s = n - 12
+        val s = maxOf(0, n - 12)
+        if (n - s < 5) return null
         var hoPrev = (c[s].open + c[s].close) / 2f
         var hcPrev = (c[s].open + c[s].high + c[s].low + c[s].close) / 4f
         val ho = ArrayList<Float>()
@@ -383,10 +388,12 @@ object Strategy {
     fun htfTrend(closes: List<Float>): Int {
         val n = closes.size
         val pts = ArrayList<Float>()
+        // 4x candles on a full chart, smaller steps when fewer candles are visible (zoomed in)
+        val step = ((n - 1) / 5).coerceIn(1, 4)
         var i = n - 1
         while (i >= 0) {
             pts.add(closes[i])
-            i -= 4
+            i -= step
         }
         pts.reverse()
         if (pts.size < 6) return 0
@@ -413,7 +420,7 @@ object Strategy {
         val c = x.c
         val n = c.size
         val last = c[n - 1]
-        val prev = c.subList(n - 12, n - 1)
+        val prev = c.subList(maxOf(0, n - 12), n - 1)
         val hh = prev.maxOf { it.high }
         val ll = prev.minOf { it.low }
         val rg = last.high - last.low
@@ -520,7 +527,11 @@ object Strategy {
         val bNames = ArrayList<String>()
         val sNames = ArrayList<String>()
         for (f in all) {
-            val v = f(x) ?: continue
+            val v = (try {
+                f(x)
+            } catch (e: IndexOutOfBoundsException) {
+                null
+            }) ?: continue
             var m = if (v.kind == 1) {
                 if (regime == 1) 1.25f else if (regime == -1) 0.55f else 1f
             } else {
@@ -592,6 +603,7 @@ object Strategy {
         val c = candles.dropLast(1)
         val forming = candles.last()
         val n = c.size
+        if (n < 7) return null
         val atr = Ind.atr(c, 14)
         if (atr < 1f) return null
         val closes = c.map { it.close }

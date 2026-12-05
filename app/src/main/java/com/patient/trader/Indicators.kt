@@ -29,8 +29,13 @@ object Ind {
         return 100f - 100f / (1f + ag / al)
     }
 
-    fun rsi(v: List<Float>, p: Int = 14): List<Float> {
+    fun rsi(v: List<Float>, p0: Int = 14): List<Float> {
         val out = ArrayList<Float>(v.size)
+        val p = minOf(p0, v.size - 2)      // shorter period when few candles are visible
+        if (p < 3) {
+            for (i in v.indices) out.add(50f)
+            return out
+        }
         if (v.size <= p) {
             for (i in v.indices) out.add(50f)
             return out
@@ -136,7 +141,7 @@ object Ind {
         val out = FloatArray(n)
         // shorter period when fewer candles are visible (zoomed-in chart) so ADX still works
         val p = minOf(p0, (n - 2) / 2)
-        if (p < 6) return out
+        if (p < 5) return out
         val tr = FloatArray(n)
         val pdm = FloatArray(n)
         val mdm = FloatArray(n)
@@ -187,9 +192,10 @@ object Ind {
     }
 
     /** Kaufman efficiency ratio: 1 = straight line, 0 = pure noise. */
-    fun er(v: List<Float>, p: Int): Float {
+    fun er(v: List<Float>, p0: Int): Float {
         val n = v.size
-        if (n <= p) return 0f
+        val p = minOf(p0, n - 1)
+        if (p < 3) return 0f
         var path = 0f
         for (i in n - p until n) path += abs(v[i] - v[i - 1])
         if (path <= 0f) return 0f

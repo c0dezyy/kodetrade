@@ -10,6 +10,8 @@ import kotlin.math.max
  *
  *  1. LIVE CONFIRM - a closed-candle setup is checked against the forming candle and fires at once
  *                    if the live candle agrees (not reversing, not rejecting, not already run far).
+ *  PAST CANDLES - before any entry the gut reads the closed candles (streak, trend, wicks, exhaustion)
+ *                    to judge if the forming candle will CONTINUE or FLIP, and blocks trades that do not fit.
  *  2. INSTINCT     - with no classic setup it still acts on what the forming candle shows:
  *                    a live breakout with the trend, a fast push (momentum plunge / surge), or a
  *                    stop-hunt rejection at an extreme.
@@ -65,6 +67,102 @@ object Gut {
         return null
     }
 
+    /**
+     * What the PAST candles say about the candle forming now.
+     * prev = colour of the last real closed candle (1 up, -1 down, 0 = indecision, nothing to lean on).
+     * dir  = expected colour of the forming candle: prev (CONTINUE), -prev (FLIP) or 0 (UNSURE).
+     * cont / flip = the two scores (0..1) behind that call.
+     */
+    private class Outlook(val prev: Int, val dir: Int, val cont: Float, val flip: Float, val tag: String)
+
+    private fun outlookOf(c: List<Candle>, atr: Float): Outlook {
+        val n = c.size
+        if (n < 4) return Outlook(0, 0, 0f, 0f, "past unclear")
+        fun body(k: Candle) = abs(k.close - k.open)
+        // last closed candle that is a real candle, not a doji
+        val li = if (body(c[n - 1]) >= 0.12f * atr) n - 1 else if (body(c[n - 2]) >= 0.12f * atr) n - 2 else -1
+        if (li < 0) return Outlook(0, 0, 0f, 0f, "past indecision")
+        val last = c[li]
+        val d = if (last.green) 1 else -1
+
+        val closes = c.map { it.close }
+        val e9 = Ind.ema(closes, 9)
+        val e21 = Ind.ema(closes, 21)
+        val rsi = Ind.rsi(closes, 14)[n - 1]
+        val adx = Ind.adx(c, 14)[n - 1]
+        val er = Ind.er(closes, 14)
+        val htf = Strategy.htfTrend(closes)
+        val trendDir = if (e9[n - 1] > e21[n - 1]) 1 else -1
+
+        var streak = 0
+        var i = li
+        while (i >= 0 && c[i].green == last.green && body(c[i]) >= 0.08f * atr) {
+            streak++
+            i--
+        }
+        val rg = last.high - last.low
+        val bd = body(last)
+        val closePos = if (rg <= 0f) 0.5f else (if (d > 0) last.close - last.low else last.high - last.close) / rg
+        val counterWick = if (rg <= 0f) 0f else (if (d > 0) last.high - last.close else last.close - last.low) / rg
+        val stretch = (c[n - 1].close - e21[n - 1]) * d / atr
+        val shrinking = streak >= 3 && li >= 1 && bd < 0.6f * body(c[li - 1])
+
+        // ---- reasons the move CONTINUES ----
+        val streakOk = when (streak) {
+            1 -> 0.5f
+            2, 3 -> 1f
+            4 -> 0.4f
+            else -> 0.1f
+        }
+        val cont = 0.25f * (if (trendDir == d) 1f else 0f) +
+            0.15f * (if (htf == d) 1f else if (htf == 0) 0.5f else 0f) +
+            0.15f * clamp01((er - 0.2f) / 0.4f) +
+            0.15f * clamp01((closePos - 0.5f) / 0.35f) +
+            0.10f * streakOk +
+            0.10f * clamp01(1f - counterWick / 0.4f) +
+            0.10f * clamp01((adx - 15f) / 15f)
+
+        // ---- reasons the move is TIRED and flips ----
+        var flip = 0f
+        if (streak >= 4) flip += 0.25f
+        if (streak >= 5) flip += 0.15f
+        if (bd > 2.0f * atr) flip += 0.20f
+        if ((d > 0 && rsi > 70f) || (d < 0 && rsi < 30f)) flip += 0.20f
+        if (stretch > 2.2f) flip += 0.20f
+        if (rg > 0.6f * atr && counterWick > 0.45f) flip += 0.20f
+        if (shrinking) flip += 0.10f
+        if (htf == -d) flip += 0.10f
+        flip = clamp01(flip)
+
+        return when {
+            cont >= 0.62f && flip <= 0.25f ->
+                Outlook(d, d, cont, flip, "past: CONTINUE ${"%.2f".format(cont)} streak$streak")
+            flip >= 0.5f && cont <= 0.5f ->
+                Outlook(d, -d, cont, flip, "past: FLIP ${"%.2f".format(flip)} streak$streak")
+            else -> Outlook(d, 0, cont, flip, "past: unsure c${"%.2f".format(cont)}/f${"%.2f".format(flip)}")
+        }
+    }
+
+    /**
+     * Super-safe rule: the trade must fit what the past candles say.
+     *  - trading WITH the last candle needs the past to say CONTINUE (or at least no flip pressure)
+     *  - trading AGAINST it needs the past to say FLIP and the live candle must already be flipping
+     * Returns why not, or null when it fits.
+     */
+    private fun outlookBlock(o: Outlook, f: Candle, atr: Float, side: Int, vel: Float?): String? {
+        if (o.prev == 0) return "past candles undecided"
+        if (side == o.prev) {
+            if (o.dir == -side) return "past says it flips, not continuing"
+            if (o.dir == 0 && o.flip >= 0.35f) return "past unsure, flip risk"
+            return null
+        }
+        if (o.dir != side) return "past says it still continues, not reversing"
+        val mv = (f.close - f.open) * side / atr
+        if (mv < 0.2f) return "flip not confirmed by live candle yet"
+        if (vel == null || vel * side / atr < 0.05f) return "flip not confirmed by price speed"
+        return null
+    }
+
     /** Checks an outside signal (copy trading) against the live chart with the same safety rules. */
     fun confirm(candles: List<Candle>, side: Int, reason: String, names: List<String>, p: Params, now: Long): Decision {
         if (candles.size < MIN_CANDLES) return Decision(0, "Copy: learning chart")
@@ -73,8 +171,11 @@ object Gut {
         val c = candles.dropLast(1)
         val atr = Ind.atr(c, 14)
         if (atr < 1f) return Decision(0, "Copy skipped: candles flat", q.score)
-        val bad = liveBadOf(candles.last(), atr, side, velocity(now, 2000L))
+        val cv = velocity(now, 2000L)
+        val bad = liveBadOf(candles.last(), atr, side, cv)
         if (bad != null) return Decision(0, "Copy waiting: $bad", q.score)
+        val ob = outlookBlock(outlookOf(c, atr), candles.last(), atr, side, cv)
+        if (ob != null) return Decision(0, "Copy waiting: $ob", q.score)
         val htf = Strategy.htfTrend(c.map { it.close })
         if (p.htfStrict && htf == -side) return Decision(0, "Copy skipped: against higher trend", q.score)
         return Decision(side, reason, q.score, 1f, names, false, true)
@@ -117,10 +218,13 @@ object Gut {
         fun liveBad(side: Int): String? = liveBadOf(f, atr, side, vel)
 
         // ---- 1. live confirmation of a classic / ride setup ----
+        val ol = outlookOf(c, atr)
         if (base.side != 0) {
             val bad = liveBad(base.side)
             if (bad != null) return Decision(0, "WAIT live: $bad", q.score)
-            return base.copy(reason = base.reason + " | live ok", gut = true)
+            val ob = outlookBlock(ol, f, atr, base.side, vel)
+            if (ob != null) return Decision(0, "WAIT $ob", q.score)
+            return base.copy(reason = base.reason + " | live ok | " + ol.tag, gut = true)
         }
 
         // ---- 2. instinct (no classic setup) ----
@@ -157,6 +261,8 @@ object Gut {
             if (side > 0 && rsi > 78f) continue
             if (side < 0 && rsi < 22f) continue
             if (liveBad(side) != null) continue
+            if (outlookBlock(ol, f, atr, side, vel) != null) continue
+            val oBonus = if (ol.dir == side) 0.08f * (if (ol.dir == ol.prev) ol.cont else ol.flip) else -0.04f
             if (tsec >= 60 && htf != side) continue
             val vs = v * side / atr
             if (vs < 0.05f) continue
@@ -173,7 +279,7 @@ object Gut {
                     0.20f * clamp01((bodyShare - 0.5f) / 0.4f) +
                     0.20f * htfAgree +
                     0.15f * clamp01(vs / 0.3f)
-                offer(side, conv, "Gut break")
+                offer(side, conv + oBonus, "Gut break")
             }
 
             // fast push: strong one-way move right now (e.g. price dropping fast), still with room to run
@@ -186,7 +292,7 @@ object Gut {
                     0.20f * clamp01((bodyShare - 0.6f) / 0.3f) +
                     0.15f * htfAgree +
                     0.20f * clamp01(vs / 0.4f) - 0.03f
-                offer(side, conv, "Gut push")
+                offer(side, conv + oBonus, "Gut push")
             }
 
             // live stop-hunt rejection (poke past a level, snap back)
@@ -202,7 +308,7 @@ object Gut {
                     0.20f * (if (htf == side) 1f else 0.6f) +
                     0.15f * clamp01(vs / 0.3f) +
                     0.10f * rsiHelp
-                offer(side, conv, "Gut sweep")
+                offer(side, conv + oBonus, "Gut sweep")
             }
         }
 
@@ -210,7 +316,7 @@ object Gut {
         val tag = if (bestSide > 0) "BUY" else "SELL"
         return Decision(
             bestSide,
-            "$tag ${bestName.uppercase()} ${"%.2f".format(bestConv)}/${"%.2f".format(need)} ADX${adx.toInt()} Q${q.score}",
+            "$tag ${bestName.uppercase()} ${"%.2f".format(bestConv)}/${"%.2f".format(need)} ADX${adx.toInt()} Q${q.score} | ${ol.tag}",
             q.score, bestConv, listOf(bestName), false, true
         )
     }

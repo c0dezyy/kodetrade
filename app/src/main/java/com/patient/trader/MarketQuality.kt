@@ -12,7 +12,7 @@ class Quality(val score: Int, val block: Boolean, val reason: String)
 object MarketQuality {
 
     fun assess(c: List<Candle>): Quality {
-        if (c.size < 16) return Quality(0, true, "Too few candles (${c.size})")
+        if (c.size < MIN_CANDLES) return Quality(0, true, "Too few candles (${c.size})")
         val closed = c.dropLast(1)
         val forming = c.last()
         val recent = closed.takeLast(20)

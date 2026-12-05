@@ -1006,7 +1006,7 @@ class OverlayService : Service() {
         }
         val po = si.payout
         val candles = readCandles(f, si)
-        if (candles.size >= 20) {
+        if (candles.size >= MIN_CANDLES) {
             val q = MarketQuality.assess(candles)
             lastQuality = q.score
             val good = !q.block && q.score >= modes[modeIdx].minQuality + 6
