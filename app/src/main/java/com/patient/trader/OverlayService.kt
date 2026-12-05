@@ -55,9 +55,9 @@ class OverlayService : Service() {
     )
 
     private val modes = listOf(
-        Params(4.6f, 3, 62, "SAFE", 0.25f, true),
-        Params(3.4f, 2, 52, "BALANCED", 0.35f, false),
-        Params(2.5f, 2, 40, "RISKY", 0.50f, false)
+        Params(4.6f, 3, 62, "SAFE", 0.25f, true, 0.78f),
+        Params(3.4f, 2, 52, "BALANCED", 0.35f, false, 0.68f),
+        Params(2.5f, 2, 40, "RISKY", 0.50f, false, 0.58f)
     )
 
     private lateinit var wm: WindowManager
@@ -82,14 +82,17 @@ class OverlayService : Service() {
     private lateinit var statusTv: TextView
     private lateinit var modeBtn: Button      // DEMO / LIVE
     private lateinit var infoTv: TextView
-    private lateinit var winEt: EditText
+    private lateinit var secEt: EditText
     private lateinit var lossEt: EditText
+    private lateinit var headerTv: TextView
+    private lateinit var hideBtn: Button
+    private lateinit var inputsBox: LinearLayout
     private val levelBtns = ArrayList<Button>()  // SAFE / BALANCED / RISKY
 
     @Volatile private var running = false
     @Volatile private var demo = true
     @Volatile private var autoTradeSec = 0     // always read from the order panel
-    @Volatile private var winTarget = 5
+    @Volatile private var tradeSetting = 0     // 0 = read from the order panel, else seconds typed in
     @Volatile private var lossLimit = 3
     @Volatile private var modeIdx = 1
     @Volatile private var bump = 0f            // extra strictness after losses
@@ -294,6 +297,7 @@ class OverlayService : Service() {
             val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
             imm.hideSoftInputFromWindow(v.windowToken, 0)
             setPanelFocusable(false)
+            if (::lossEt.isInitialized && ::secEt.isInitialized) readInputs()
             true
         }
         return et
@@ -346,23 +350,28 @@ class OverlayService : Service() {
         panel.setBackgroundColor(Color.argb(225, 20, 24, 32))
         panel.setPadding(dp(8), dp(4), dp(8), dp(6))
 
-        val header = TextView(this)
-        header.text = "≡ PatientTrader (drag here)"
+        headerTv = TextView(this)
+        val header = headerTv
+        header.text = "≡ PatientTrader  W0 L0 (drag)"
         header.textSize = 12f
         header.setTextColor(Color.WHITE)
         panel.addView(header)
 
-        winEt = numberField("5")
+        secEt = numberField("0")
         lossEt = numberField("3")
-        panel.addView(row("Win target", winEt))
-        panel.addView(row("Loss limit", lossEt))
+        inputsBox = LinearLayout(this)
+        inputsBox.orientation = LinearLayout.VERTICAL
+        inputsBox.addView(row("Trade sec (0=auto)", secEt))
+        inputsBox.addView(row("Loss limit", lossEt))
+        panel.addView(inputsBox)
 
         val startBtn = smallBtn("START", Color.rgb(39, 174, 96))
         val stopBtn = smallBtn("STOP", Color.rgb(192, 57, 43))
         val resetBtn = smallBtn("RESET", Color.rgb(52, 73, 94))
+        hideBtn = smallBtn("HIDE", Color.rgb(99, 110, 114))
         val btnRow = LinearLayout(this)
         btnRow.orientation = LinearLayout.HORIZONTAL
-        for (b in listOf(startBtn, stopBtn, resetBtn)) {
+        for (b in listOf(startBtn, stopBtn, resetBtn, hideBtn)) {
             val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             lp.setMargins(dp(2), dp(4), dp(2), 0)
             btnRow.addView(b, lp)
@@ -407,14 +416,13 @@ class OverlayService : Service() {
         panel.addView(statusTv)
 
         startBtn.setOnClickListener {
-            winTarget = (winEt.text.toString().toIntOrNull() ?: 5).coerceIn(1, 99)
-            lossLimit = (lossEt.text.toString().toIntOrNull() ?: 3).coerceIn(1, 99)
+            readInputs()
             if (!demo && !TapService.ready()) {
                 statusTv.text = "LIVE needs the accessibility service ON (Settings > Accessibility > PatientTrader)."
                 return@setOnClickListener
             }
-            if (wins >= winTarget || losses >= lossLimit) {
-                statusTv.text = "Limit already reached (W$wins L$losses). Press RESET first."
+            if (losses >= lossLimit) {
+                statusTv.text = "Loss limit already reached (W$wins L$losses). Press RESET first."
                 return@setOnClickListener
             }
             // counts and learning are kept (e.g. after CHANGE MARKET); only the live state restarts
@@ -439,7 +447,16 @@ class OverlayService : Service() {
         resetBtn.setOnClickListener {
             resetSession()
             statusTv.text = "Reset. W0 L0 - counters and learning cleared."
+            headerTv.text = "≡ PatientTrader  W0 L0 (drag)"
             showInfo(info)
+        }
+        hideBtn.setOnClickListener {
+            val hide = inputsBox.visibility == View.VISIBLE
+            readInputs()
+            inputsBox.visibility = if (hide) View.GONE else View.VISIBLE
+            infoTv.visibility = if (hide) View.GONE else View.VISIBLE
+            hideBtn.text = if (hide) "SHOW" else "HIDE"
+            wm.updateViewLayout(panel, panelLp)
         }
         modeBtn.setOnClickListener {
             demo = !demo
@@ -466,6 +483,12 @@ class OverlayService : Service() {
             p.flags = if (touchable) p.flags and f.inv() else p.flags or f
             wm.updateViewLayout(v, p)
         }
+    }
+
+    /** Reads the two typed values. Trade sec: any seconds you like (0 = read from the screen). */
+    private fun readInputs() {
+        tradeSetting = (secEt.text.toString().toIntOrNull() ?: 0).coerceIn(0, 3600)
+        lossLimit = (lossEt.text.toString().toIntOrNull() ?: 3).coerceIn(1, 99)
     }
 
     private fun paintLevels() {
@@ -548,7 +571,8 @@ class OverlayService : Service() {
 
     // ---------------------------------------------------------------- brain
 
-    private fun tradeSecs(): Int = if (autoTradeSec > 0) autoTradeSec else 60
+    private fun tradeSecs(): Int =
+        if (tradeSetting > 0) tradeSetting else if (autoTradeSec > 0) autoTradeSec else 60
 
     /** How long after a candle opens we are still willing to enter. */
     private fun entryEndMs(tf: Int): Long = (tf * 250L).coerceIn(2500L, 20000L)
@@ -634,10 +658,7 @@ class OverlayService : Service() {
         lastAct = "$word $nm"
         say("$word $nm $detail  W$wins L$losses")
 
-        if (wins >= winTarget) {
-            buzz()
-            stopRun("WIN TARGET reached ($winTarget). W$wins L$losses - press RESET to go again.")
-        } else if (losses >= lossLimit) {
+        if (losses >= lossLimit) {
             buzz()
             stopRun("LOSS LIMIT reached ($lossLimit). W$wins L$losses - press RESET to go again.")
         }
@@ -659,7 +680,10 @@ class OverlayService : Service() {
         val last = if (lastAct.isNotEmpty()) " | $lastAct" else ""
         val strict = if (bump > 0f) " | +${"%.1f".format(bump)}" else ""
         val t = "TF ${tf}s [${CandleClock.source}, $sync] candle ${into}s | $mk$po | Q$lastQuality | W$wins L$losses$bal$strict$last"
-        ui.post { infoTv.text = t }
+        ui.post {
+            infoTv.text = t
+            headerTv.text = "≡ PatientTrader  W$wins L$losses (drag)"
+        }
     }
 
     private fun step() {
@@ -735,7 +759,9 @@ class OverlayService : Service() {
         val name = if (d.side > 0) "BUY" else "SELL"
         val tfMs = tf * 1000L
         val into = CandleClock.into(now)
-        if (into < 300L || into > entryEndMs(tf)) {
+        val lo = if (d.ride) 1500L else 300L
+        val hi = if (d.ride) (tf * 550L).coerceIn(4000L, 40000L) else entryEndMs(tf)
+        if (into < lo || into > hi) {
             streak = 0
             lastSide = 0
             say("$name setup seen - next candle in ${(tfMs - into) / 1000}s. ${d.reason}")

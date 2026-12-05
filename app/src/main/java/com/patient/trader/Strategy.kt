@@ -10,7 +10,8 @@ data class Decision(
     val reason: String,
     val quality: Int = 0,
     val score: Float = 0f,
-    val names: List<String> = emptyList()
+    val names: List<String> = emptyList(),
+    val ride: Boolean = false      // trend-ride entry: may enter later in the candle
 )
 
 /**
@@ -24,7 +25,8 @@ class Params(
     val minQuality: Int,
     val label: String,
     val conflict: Float,
-    val htfStrict: Boolean
+    val htfStrict: Boolean,
+    val rideMin: Float
 )
 
 /** kind: 1 = trend following, -1 = reversal / mean reversion */
@@ -478,7 +480,7 @@ object Strategy {
 
     // ------------------------------------------------------------ decision
 
-    fun decide(candles: List<Candle>, p: Params, bump: Float = 0f): Decision {
+    private fun classic(candles: List<Candle>, p: Params, bump: Float): Decision {
         if (candles.size < 30) return Decision(0, "Learning chart (${candles.size}/30 candles)")
 
         val q = MarketQuality.assess(candles)
@@ -563,5 +565,90 @@ object Strategy {
             "$tag ${"%.1f".format(win)} ${names.joinToString("+")} | $regimeTag $htfTag Q${q.score}",
             q.score, win, names.toList()
         )
+    }
+
+    // ------------------------------------------------------------ trend ride
+
+    private fun wickShare(k: Candle): Float {
+        val rg = k.high - k.low
+        return if (rg <= 0f) 1f else (rg - body(k)) / rg
+    }
+
+    /**
+     * Sneaks into a developing long trend. It only fires when everything lines up:
+     * EMA stack + slope, higher-timeframe agreement, efficiency ratio, ADX rising, a run of
+     * real candles in the trend direction, higher-lows / lower-highs structure, clean wicks,
+     * building momentum, price not stretched from the EMA, RSI not exhausted, and the
+     * candle that is forming right now moving with the trend (not reversing against it).
+     */
+    private fun trendRide(candles: List<Candle>, p: Params, bump: Float): Decision? {
+        if (candles.size < 30) return null
+        val c = candles.dropLast(1)
+        val forming = candles.last()
+        val n = c.size
+        val atr = Ind.atr(c, 14)
+        if (atr < 1f) return null
+        val closes = c.map { it.close }
+        val e9 = Ind.ema(closes, 9)
+        val e21 = Ind.ema(closes, 21)
+        val adx = Ind.adx(c, 14)
+        val rsi = Ind.rsi(closes, 14)
+        val er = Ind.er(closes, 10)
+
+        val dir = if (e9[n - 1] > e21[n - 1] && e21[n - 1] > e21[n - 5]) 1
+        else if (e9[n - 1] < e21[n - 1] && e21[n - 1] < e21[n - 5]) -1 else 0
+        if (dir == 0) return null
+        if (htfTrend(closes) != dir) return null
+        if (er < 0.35f || adx[n - 1] < 20f) return null
+
+        val r = rsi[n - 1]
+        if (dir > 0 && (r > 76f || r < 45f)) return null
+        if (dir < 0 && (r < 24f || r > 55f)) return null
+        val dist = (closes[n - 1] - e21[n - 1]) * dir / atr
+        if (dist > 2.4f || dist < 0.1f) return null
+
+        // the forming candle must agree with the trend and not be a spike
+        val fMove = (forming.close - forming.open) * dir
+        if (fMove < -0.35f * atr) return null
+        if (forming.high - forming.low > 2.2f * atr) return null
+
+        val sEr = ((er - 0.3f) / 0.4f).coerceIn(0f, 1f)
+        val sAdx = ((adx[n - 1] - 18f) / 17f).coerceIn(0f, 1f) * (if (adx[n - 1] >= adx[n - 3]) 1f else 0.6f)
+        val withDir = c.takeLast(6).count { (it.green == (dir > 0)) && body(it) >= 0.3f * atr }
+        val sSeq = ((withDir - 2) / 3f).coerceIn(0f, 1f)
+        val struct = if (dir > 0) (c[n - 1].low >= c[n - 3].low && c[n - 2].low >= c[n - 4].low)
+        else (c[n - 1].high <= c[n - 3].high && c[n - 2].high <= c[n - 4].high)
+        val sStruct = if (struct) 1f else 0.3f
+        val wick = c.takeLast(4).map { wickShare(it) }.average().toFloat()
+        val sClean = (1f - (wick - 0.25f) / 0.35f).coerceIn(0f, 1f)
+        val b3 = c.takeLast(3).map { body(it) }.average().toFloat()
+        val b3p = c.subList(n - 6, n - 3).map { body(it) }.average().toFloat()
+        val sMom = ((b3 / (b3p + 0.001f) - 0.6f) / 0.6f).coerceIn(0f, 1f)
+        val sForm = if (fMove >= 0.05f * atr) 1f else 0.6f
+
+        val score = 0.22f * sEr + 0.18f * sAdx + 0.16f * sSeq + 0.12f * sStruct +
+            0.12f * sClean + 0.10f * sMom + 0.10f * sForm
+        val need = p.rideMin + bump * 0.1f
+        if (score < need) return null
+
+        val tag = if (dir > 0) "BUY" else "SELL"
+        return Decision(
+            dir,
+            "$tag RIDE ${"%.2f".format(score)}/${"%.2f".format(need)} ER${"%.2f".format(er)} ADX${adx[n - 1].toInt()}",
+            0, score, listOf("Trend ride"), true
+        )
+    }
+
+    fun decide(candles: List<Candle>, p: Params, bump: Float = 0f): Decision {
+        val cl = classic(candles, p, bump)
+        if (candles.size < 30) return cl
+        val q = MarketQuality.assess(candles)
+        if (q.block || q.score < p.minQuality) return cl      // bad candles: never ride
+        val ride = trendRide(candles, p, bump) ?: return cl
+        if (cl.side != 0 && cl.side != ride.side) {
+            return Decision(0, "Trend vs reversal conflict (Q${q.score})", q.score)
+        }
+        val names = (ride.names + cl.names).distinct()
+        return Decision(ride.side, ride.reason, q.score, ride.score, names, true)
     }
 }

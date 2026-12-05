@@ -10,8 +10,7 @@ download `PatientTrader-debug-apk` from the run's Artifacts.
 
 ## What it does
 - **Screen reading (OCR, ML Kit, on-device):** market name, payout %, balance, server clock,
-  candle countdown, timeframe, time axis, price axis, trade time. Timeframe and trade time are
-  always automatic (no inputs).
+  candle countdown, timeframe, time axis, price axis, trade time. Candle timeframe is automatic.
 - **18 strategies voting together:** pullback, EMA cross, MACD, RSI reversal, Bollinger bounce,
   Bollinger squeeze, Stochastic, engulfing, pin bar, support/resistance, Donchian breakout,
   Heikin-Ashi, 3-candle momentum, **Supertrend, liquidity sweep, morning/evening star,
@@ -23,7 +22,10 @@ download `PatientTrader-debug-apk` from the run's Artifacts.
 - **Market quality score (0-100):** bad charts block trading.
 - **CHANGE MARKET:** if candles stay poor, no setup shows for 150 s, payout drops under 80% or no
   candles are found, the bot stops, vibrates and tells you to change the market yourself.
-- **Limits:** Win target and Loss limit (counts). Reaching either stops the bot. RESET clears W/L.
+- **Win counter / loss limit:** every win is counted (the bot never stops on wins). Reaching the Loss limit stops it. RESET clears W/L.
+- **Trend ride:** when candles are clean and a long trend is developing (EMA stack + slope, higher-timeframe agreement, efficiency ratio, ADX rising, run of real candles, higher-lows/lower-highs, clean wicks, building momentum, price not stretched, RSI not exhausted, forming candle moving with the trend) it sneaks in with the trend, also later in the candle than normal setups.
+- **Trade sec:** type any seconds (e.g. 3); 0 = read from the screen. Used for the result check and cooldown.
+- **HIDE:** collapses the inputs and info line so the panel is small.
 - **MODE:** SAFE / BALANCED / RISKY (SAFE also refuses trades against the higher-timeframe trend).
 - **Tapping:** taps are checked and retried; the last tap result shows in the info line.
 

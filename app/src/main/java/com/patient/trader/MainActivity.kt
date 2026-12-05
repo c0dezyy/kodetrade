@@ -36,9 +36,9 @@ class MainActivity : Activity() {
             "If Android says 'restricted setting', open Settings > Apps > PatientTrader > menu > Allow restricted settings.\n" +
             "3) Tap Start overlay, accept screen capture, then open your trading app.\n" +
             "4) Drag the BUY circle onto the Buy button and the SELL circle onto the Sell button.\n" +
-            "5) Set Win target / Loss limit and pick SAFE, BALANCED or RISKY. Press START. " +
-            "It begins in DEMO (signals only). Tap DEMO to switch to LIVE.\n" +
-            "6) Candle timeframe and trade time are read from the screen automatically. " +
+            "5) Set Loss limit and (optional) Trade sec, pick SAFE, BALANCED or RISKY. Press START. " +
+            "It begins in DEMO (signals only). Tap DEMO to switch to LIVE. HIDE shrinks the panel.\n" +
+            "6) Candle timeframe is read from the screen. Trade sec 0 = read from the screen too. " +
             "When the market is bad the bot stops and says CHANGE MARKET - change it yourself, then press START.\n\n"
         root.addView(info)
 
