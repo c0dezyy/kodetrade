@@ -84,3 +84,18 @@ download `PatientTrader-debug-apk` from the run's Artifacts.
 - **Market potential (Potential.kt):** long candles and runs of long candles in one direction (several sequences = the market trends in bursts) mark a market as having potential. Such a market is no longer rejected as "many short candles" / "slow", is accepted with a lower clean-share bar, gets 3x longer before "no setups" triggers a change, and a rejected market with potential is retried after 1 min instead of 4 and preferred in the list. A spike cancels potential.
 - **Seq ride (new entry):** 2+ solid candles running one way in a market with potential, clean wicks, not exhausted or stretched, live candle and speed agree.
 - **Memory between sessions:** what each strategy learned is saved and loaded at 70% weight, so recent results count more than older ones. RESET clears it.
+
+## v3.8 - no decisions on a flipping candle, proper entries on strong candles
+- **Forming-candle guard (Forming.kt), applied to every entry path:** no decision while the candle is still settling after its open, none while it keeps crossing its own open (unless it has been calm for a while and is now clearly moving one way), none on a big-range / tiny-body candle, and the live candle must already be moving WITH the trade. Counters restart every candle and when the chart shows a different candle than the one tracked.
+- **Strong / long candle entry (`Gut long`):** while a candle is being made with a long one-way body (big move, high body share, clean against-wick, little give-back, price speed SURGE or STEADY, room to the next level, not chasing an exhausted run), it can enter at any point in the candle, not only at the open.
+- **All limits depend on the mode:**
+
+| | SAFE | BALANCED | RISKY |
+|---|---|---|---|
+| Settle after open | 15% of candle (min 3 s) | 10% (min 2 s) | 6% (min 1.2 s) |
+| Flips of the open allowed | 1 | 2 | 3 |
+| Calm time after a flip | 2.5 s | 1.8 s | 1.2 s |
+| Min move with the trade | 0.22 ATR | 0.14 | 0.07 |
+| Long candle size | 1.1 - 1.9 ATR | 0.9 - 2.2 | 0.7 - 2.6 |
+| Max give-back | 18% | 25% | 33% |
+| Against higher timeframe | never, trend must agree | no | allowed |

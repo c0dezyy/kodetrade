@@ -36,7 +36,17 @@ class Params(
     val htfStrict: Boolean,
     val rideMin: Float,
     val gutMin: Float = 0.7f,      // conviction needed for a pure live instinct entry
-    val perCandle: Int = 2         // max trades inside one candle
+    val perCandle: Int = 2,        // max trades inside one candle
+    // ---- forming-candle discipline (Forming.kt) and strong-candle entries, per mode
+    val settleFrac: Float = 0.10f, // share of the candle timeframe to wait before deciding on the live candle
+    val settleMinMs: Long = 2000L, // ... but at least this long
+    val maxCross: Int = 2,         // times the live candle may cross its own open before it counts as flipping
+    val calmMs: Long = 1800L,      // calm time after the last flip before a strong move is trusted
+    val minMove: Float = 0.14f,    // ATR the live candle must already have moved WITH the trade
+    val longMv: Float = 0.9f,      // ATR move that makes the forming candle a "long candle" entry
+    val longCap: Float = 2.2f,     // ... and the size where it is too late to chase
+    val retrace: Float = 0.25f,    // share of the move the long candle may give back and still count as strong
+    val longCounterHtf: Boolean = false   // long-candle entry allowed against the higher-timeframe trend
 )
 
 /** kind: 1 = trend following, -1 = reversal / mean reversion */

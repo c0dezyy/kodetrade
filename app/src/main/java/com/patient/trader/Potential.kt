@@ -144,6 +144,7 @@ object Potential {
 
         val sp = Speed.read(candles, now)
         if (Speed.gate(sp, d) != null) return null
+        if (Forming.check(candles, atr, now, d, p) != null) return null
 
         val conv = (0.35f + 0.30f * pot.score + 0.10f * (if (htf == d) 1f else 0f) +
             0.10f * ((er - 0.2f) / 0.4f).coerceIn(0f, 1f) + Speed.bonus(sp, d)).coerceIn(0f, 1f)

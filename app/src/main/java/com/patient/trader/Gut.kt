@@ -40,6 +40,7 @@ object Gut {
         hist.clear()
         histSlot = -1L
         Sneak.reset()
+        Forming.reset()
     }
 
     /** Price change over about the last windowMs, or null when there is not enough live data yet. */
@@ -177,6 +178,8 @@ object Gut {
         if (bad != null) return Decision(0, "Copy waiting: $bad", q.score)
         val ob = outlookBlock(outlookOf(c, atr), candles.last(), atr, side, cv)
         if (ob != null) return Decision(0, "Copy waiting: $ob", q.score)
+        val fq = Forming.check(candles, atr, now, side, p)
+        if (fq != null) return Decision(0, "Copy waiting: $fq", q.score)
         val htf = Strategy.htfTrend(c.map { it.close })
         if (p.htfStrict && htf == -side) return Decision(0, "Copy skipped: against higher trend", q.score)
         return Decision(side, reason, q.score, 1f, names, false, true)
@@ -228,6 +231,8 @@ object Gut {
             if (ob != null) return Decision(0, "WAIT $ob", q.score)
             val sg = Speed.gate(sp, base.side)
             if (sg != null) return Decision(0, "WAIT $sg", q.score)
+            val fq = Forming.check(candles, atr, now, base.side, p)
+            if (fq != null) return Decision(0, "WAIT $fq", q.score)
             return base.copy(reason = base.reason + " | live ok | " + ol.tag + " | " + sp.tag(), gut = true)
         }
 
@@ -267,6 +272,7 @@ object Gut {
             if (liveBad(side) != null) continue
             if (outlookBlock(ol, f, atr, side, vel) != null) continue
             if (Speed.gate(sp, side) != null) continue
+            if (Forming.check(candles, atr, now, side, p) != null) continue
             val oBonus = (if (ol.dir == side) 0.08f * (if (ol.dir == ol.prev) ol.cont else ol.flip) else -0.04f) +
                 Speed.bonus(sp, side)
             if (tsec >= 60 && htf != side) continue
@@ -299,6 +305,33 @@ object Gut {
                     0.15f * htfAgree +
                     0.20f * clamp01(vs / 0.4f) - 0.03f
                 offer(side, conv + oBonus, "Gut push")
+            }
+
+            // strong forming candle: a LONG candle being made right now (not only at the open).
+            // Every limit comes from the mode: how big it must be, how much it may give back, whether it may go
+            // against the higher timeframe, and where it is too late to chase.
+            run {
+                val agWick = if (rg <= 0f) 1f else (if (side > 0) upper else lower) / rg
+                val peak = if (side > 0) f.high - f.open else f.open - f.low
+                val cur = fMove * side
+                val retr = if (peak > 0f) ((peak - cur) / peak).coerceAtLeast(0f) else 1f
+                val roomL = if (side > 0) hh10 - f.close else f.close - ll10
+                val trendOk = if (p.htfStrict) (trendDir == side && htf != -side) else (htf != -side || p.longCounterHtf)
+                val exhausted = side == ol.prev && ol.flip >= 0.6f
+                val spOk = sp.live && sp.dir == side && (sp.state == "SURGE" || sp.state == "STEADY")
+                if (mv >= p.longMv && mv <= p.longCap && bodyShare >= 0.72f && agWick <= 0.2f &&
+                    retr <= p.retrace && trendOk && !exhausted && spOk && (roomL <= 0f || roomL >= 0.4f * atr) &&
+                    Forming.flips() <= p.maxCross
+                ) {
+                    val sizeScore = clamp01((mv - 0.8f * p.longMv) / 0.6f)
+                    val chase = clamp01((mv - 1.6f) / 0.8f)
+                    val conv = 0.25f * sizeScore +
+                        0.20f * clamp01((bodyShare - 0.65f) / 0.3f) +
+                        0.20f * clamp01(1f - retr / maxOf(p.retrace, 0.05f)) +
+                        0.15f * htfAgree +
+                        0.20f * clamp01(abs(sp.a1200) / 0.35f) - 0.08f * chase
+                    offer(side, conv + oBonus, "Gut long")
+                }
             }
 
             // live stop-hunt rejection (poke past a level, snap back)
