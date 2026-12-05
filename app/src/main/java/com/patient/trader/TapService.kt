@@ -16,26 +16,57 @@ class TapService : AccessibilityService() {
         @Volatile
         var instance: TapService? = null
 
-        fun tap(x: Float, y: Float): Boolean = stroke(x, y, x, y, 60)
+        /** True when the accessibility service is switched on and connected. */
+        fun ready(): Boolean = instance != null
 
-        fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durMs: Long): Boolean =
-            stroke(x1, y1, x2, y2, durMs)
+        /**
+         * Taps at (x, y). Reports the real outcome through [done] (true = Android finished the
+         * gesture). A cancelled gesture is retried up to twice.
+         */
+        fun tap(x: Float, y: Float, done: ((Boolean) -> Unit)? = null): Boolean {
+            val s = instance ?: return false
+            s.main.post { s.attempt(x, y, 70, 2, done) }
+            return true
+        }
+
+        fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durMs: Long): Boolean {
+            val s = instance ?: return false
+            val path = Path()
+            path.moveTo(x1, y1)
+            path.lineTo(x2, y2)
+            val g = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, durMs))
+                .build()
+            s.main.post { s.dispatchGesture(g, null, null) }
+            return true
+        }
 
         fun back(): Boolean {
             val s = instance ?: return false
             return s.performGlobalAction(GLOBAL_ACTION_BACK)
         }
+    }
 
-        private fun stroke(x1: Float, y1: Float, x2: Float, y2: Float, durMs: Long): Boolean {
-            val s = instance ?: return false
-            val path = Path()
-            path.moveTo(x1, y1)
-            if (x1 != x2 || y1 != y2) path.lineTo(x2, y2)
-            val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0, durMs))
-                .build()
-            s.main.post { s.dispatchGesture(gesture, null, null) }
-            return true
+    private fun attempt(x: Float, y: Float, durMs: Long, retries: Int, done: ((Boolean) -> Unit)?) {
+        val path = Path()
+        path.moveTo(x, y)
+        path.lineTo(x + 0.5f, y + 0.5f)   // a 0-length path is dropped by some devices
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, durMs))
+            .build()
+        val accepted = dispatchGesture(g, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                done?.invoke(true)
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                if (retries > 0) main.postDelayed({ attempt(x, y, durMs, retries - 1, done) }, 120)
+                else done?.invoke(false)
+            }
+        }, null)
+        if (!accepted) {
+            if (retries > 0) main.postDelayed({ attempt(x, y, durMs, retries - 1, done) }, 120)
+            else done?.invoke(false)
         }
     }
 
@@ -46,6 +77,11 @@ class TapService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
         return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        instance = null
+        super.onDestroy()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}

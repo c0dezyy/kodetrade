@@ -9,11 +9,23 @@ data class Decision(
     val side: Int,
     val reason: String,
     val quality: Int = 0,
-    val score: Float = 0f
+    val score: Float = 0f,
+    val names: List<String> = emptyList()
 )
 
-/** Strictness preset. */
-class Params(val minScore: Float, val minVotes: Int, val minQuality: Int, val label: String)
+/**
+ * Strictness preset.
+ * conflict = how much opposing weight (as a share of the winning weight) we tolerate.
+ * htfStrict = refuse trades against the higher-timeframe trend unless the setup is very strong.
+ */
+class Params(
+    val minScore: Float,
+    val minVotes: Int,
+    val minQuality: Int,
+    val label: String,
+    val conflict: Float,
+    val htfStrict: Boolean
+)
 
 /** kind: 1 = trend following, -1 = reversal / mean reversion */
 class Vote(val side: Int, val w: Float, val name: String, val kind: Int)
@@ -30,8 +42,39 @@ class Ctx(
     val st: Stoch,
     val adx: FloatArray,
     val swingHigh: Float,
-    val swingLow: Float
+    val swingLow: Float,
+    val sup: IntArray,
+    val htf: Int
 )
+
+/** Remembers which strategies have been winning lately and nudges their weight. */
+object Learner {
+    private val w = HashMap<String, Float>()
+    private val l = HashMap<String, Float>()
+
+    @Synchronized
+    fun record(names: List<String>, win: Boolean) {
+        for (n in names) {
+            w[n] = (w[n] ?: 0f) * 0.96f
+            l[n] = (l[n] ?: 0f) * 0.96f
+            if (win) w[n] = (w[n] ?: 0f) + 1f else l[n] = (l[n] ?: 0f) + 1f
+        }
+    }
+
+    /** 1.0 with no history, about 1.3 for a strategy that keeps winning, about 0.7 for one that keeps losing. */
+    @Synchronized
+    fun mult(name: String): Float {
+        val ww = w[name] ?: 0f
+        val ll = l[name] ?: 0f
+        return 0.5f + (ww + 3f) / (ww + ll + 6f)
+    }
+
+    @Synchronized
+    fun reset() {
+        w.clear()
+        l.clear()
+    }
+}
 
 object Strategy {
 
@@ -50,7 +93,12 @@ object Strategy {
         { x -> srRejection(x) },
         { x -> donchianBreakout(x) },
         { x -> heikinAshi(x) },
-        { x -> threeCandleMomentum(x) }
+        { x -> threeCandleMomentum(x) },
+        { x -> supertrend(x) },
+        { x -> liquiditySweep(x) },
+        { x -> starPattern(x) },
+        { x -> insideBreak(x) },
+        { x -> rsiDivergence(x) }
     )
 
     // ------------------------------------------------------------ strategies
@@ -282,9 +330,155 @@ object Strategy {
         return null
     }
 
+
+    // ------------------------------------------------------------ advanced strategies
+
+    /** Direction series of an ATR-band Supertrend (period 10, x2.5): 1 up, -1 down, 0 not ready. */
+    fun supertrendDir(c: List<Candle>, p: Int = 10, m: Float = 2.5f): IntArray {
+        val n = c.size
+        val out = IntArray(n)
+        if (n <= p + 1) return out
+        val tr = FloatArray(n)
+        for (i in 1 until n) {
+            tr[i] = maxOf(
+                c[i].high - c[i].low,
+                abs(c[i].high - c[i - 1].close),
+                abs(c[i].low - c[i - 1].close)
+            )
+        }
+        var fu = 0f
+        var fl = 0f
+        var dir = 1
+        for (i in p until n) {
+            var sum = 0f
+            for (j in i - p + 1..i) sum += tr[j]
+            val a = sum / p
+            val hl2 = (c[i].high + c[i].low) / 2f
+            val ub = hl2 + m * a
+            val lb = hl2 - m * a
+            if (i == p) {
+                fu = ub
+                fl = lb
+                dir = if (c[i].close > hl2) 1 else -1
+            } else {
+                fu = if (ub < fu || c[i - 1].close > fu) ub else fu
+                fl = if (lb > fl || c[i - 1].close < fl) lb else fl
+                if (dir == 1 && c[i].close < fl) dir = -1
+                else if (dir == -1 && c[i].close > fu) dir = 1
+            }
+            out[i] = dir
+        }
+        return out
+    }
+
+    /** Trend of the chart seen through 4x bigger candles: 1 up, -1 down, 0 unclear. */
+    fun htfTrend(closes: List<Float>): Int {
+        val n = closes.size
+        val pts = ArrayList<Float>()
+        var i = n - 1
+        while (i >= 0) {
+            pts.add(closes[i])
+            i -= 4
+        }
+        pts.reverse()
+        if (pts.size < 6) return 0
+        val e = Ind.ema(pts, 5)
+        val m = pts.size
+        val up = pts[m - 1] > e[m - 1] && e[m - 1] > e[m - 3]
+        val dn = pts[m - 1] < e[m - 1] && e[m - 1] < e[m - 3]
+        return if (up) 1 else if (dn) -1 else 0
+    }
+
+    /** Fresh Supertrend flip that the candle colour confirms. */
+    private fun supertrend(x: Ctx): Vote? {
+        val n = x.c.size
+        val last = x.c[n - 1]
+        val d = x.sup
+        if (d[n - 1] == 0 || d[n - 3] == 0) return null
+        if (d[n - 1] == 1 && (d[n - 2] == -1 || d[n - 3] == -1) && last.green) return Vote(1, 1.3f, "Supertrend", 1)
+        if (d[n - 1] == -1 && (d[n - 2] == 1 || d[n - 3] == 1) && !last.green) return Vote(-1, 1.3f, "Supertrend", 1)
+        return null
+    }
+
+    /** Stop-hunt: price spikes past a recent extreme, then closes back inside with a long wick. */
+    private fun liquiditySweep(x: Ctx): Vote? {
+        val c = x.c
+        val n = c.size
+        val last = c[n - 1]
+        val prev = c.subList(n - 12, n - 1)
+        val hh = prev.maxOf { it.high }
+        val ll = prev.minOf { it.low }
+        val rg = last.high - last.low
+        if (rg < 0.7f * x.atr) return null
+        val lower = min(last.open, last.close) - last.low
+        val upper = last.high - max(last.open, last.close)
+        if (last.low < ll && last.close > ll && lower >= 0.5f * rg && last.green)
+            return Vote(1, 1.6f, "Sweep", -1)
+        if (last.high > hh && last.close < hh && upper >= 0.5f * rg && !last.green)
+            return Vote(-1, 1.6f, "Sweep", -1)
+        return null
+    }
+
+    /** Morning star / evening star three-candle reversals. */
+    private fun starPattern(x: Ctx): Vote? {
+        val c = x.c
+        val n = c.size
+        val a = c[n - 3]
+        val m = c[n - 2]
+        val d = c[n - 1]
+        if (body(m) > 0.3f * x.atr) return null
+        val mid = (a.open + a.close) / 2f
+        if (!a.green && body(a) >= 0.6f * x.atr && d.green && body(d) >= 0.5f * x.atr && d.close > mid)
+            return Vote(1, 1.4f, "Star", -1)
+        if (a.green && body(a) >= 0.6f * x.atr && !d.green && body(d) >= 0.5f * x.atr && d.close < mid)
+            return Vote(-1, 1.4f, "Star", -1)
+        return null
+    }
+
+    /** Inside bar (pause) followed by a decisive close beyond the mother bar. */
+    private fun insideBreak(x: Ctx): Vote? {
+        val c = x.c
+        val n = c.size
+        val mother = c[n - 3]
+        val inside = c[n - 2]
+        val last = c[n - 1]
+        if (inside.high > mother.high || inside.low < mother.low) return null
+        if (x.adx[n - 1] < 15f || body(last) < 0.4f * x.atr) return null
+        if (last.green && last.close > mother.high) return Vote(1, 1.0f, "Inside-bar", 1)
+        if (!last.green && last.close < mother.low) return Vote(-1, 1.0f, "Inside-bar", 1)
+        return null
+    }
+
+    /** Price makes a new extreme but RSI does not: momentum is fading. */
+    private fun rsiDivergence(x: Ctx): Vote? {
+        val c = x.c
+        val n = c.size
+        val last = c[n - 1]
+        val lows = ArrayList<Int>()
+        val highs = ArrayList<Int>()
+        for (i in max(2, n - 24)..n - 3) {
+            val k = c[i]
+            if (k.low < c[i - 1].low && k.low < c[i - 2].low && k.low < c[i + 1].low && k.low < c[i + 2].low) lows.add(i)
+            if (k.high > c[i - 1].high && k.high > c[i - 2].high && k.high > c[i + 1].high && k.high > c[i + 2].high) highs.add(i)
+        }
+        if (lows.size >= 2) {
+            val a = lows[lows.size - 2]
+            val b = lows[lows.size - 1]
+            if (c[b].low < c[a].low && x.rsi[b] > x.rsi[a] + 3f && last.green && x.rsi[n - 1] < 55f)
+                return Vote(1, 1.5f, "RSI div", -1)
+        }
+        if (highs.size >= 2) {
+            val a = highs[highs.size - 2]
+            val b = highs[highs.size - 1]
+            if (c[b].high > c[a].high && x.rsi[b] < x.rsi[a] - 3f && !last.green && x.rsi[n - 1] > 45f)
+                return Vote(-1, 1.5f, "RSI div", -1)
+        }
+        return null
+    }
+
     // ------------------------------------------------------------ decision
 
-    fun decide(candles: List<Candle>, p: Params): Decision {
+    fun decide(candles: List<Candle>, p: Params, bump: Float = 0f): Decision {
         if (candles.size < 30) return Decision(0, "Learning chart (${candles.size}/30 candles)")
 
         val q = MarketQuality.assess(candles)
@@ -298,17 +492,20 @@ object Strategy {
 
         val closes = c.map { it.close }
         val recent = c.takeLast(20)
+        val htf = htfTrend(closes)
         val x = Ctx(
             c, atr, closes,
             Ind.ema(closes, 9), Ind.ema(closes, 21), Ind.rsi(closes, 14),
             Ind.bollinger(closes, 20, 2f), Ind.macd(closes), Ind.stoch(c, 14), Ind.adx(c, 14),
-            recent.maxOf { it.high }, recent.minOf { it.low }
+            recent.maxOf { it.high }, recent.minOf { it.low },
+            supertrendDir(c), htf
         )
 
         val adxNow = x.adx[n - 1]
         val er = Ind.er(closes, 14)
         val regime = if (adxNow >= 22f && er >= 0.28f) 1 else if (adxNow < 17f || er < 0.18f) -1 else 0
         val regimeTag = if (regime == 1) "TREND" else if (regime == -1) "RANGE" else "MIX"
+        val htfTag = if (htf > 0) "HTF up" else if (htf < 0) "HTF down" else "HTF flat"
 
         var buy = 0f
         var sell = 0f
@@ -316,11 +513,13 @@ object Strategy {
         val sNames = ArrayList<String>()
         for (f in all) {
             val v = f(x) ?: continue
-            val m = if (v.kind == 1) {
+            var m = if (v.kind == 1) {
                 if (regime == 1) 1.25f else if (regime == -1) 0.55f else 1f
             } else {
                 if (regime == 1) 0.6f else if (regime == -1) 1.25f else 1f
             }
+            if (htf != 0) m *= if (v.side == htf) 1.15f else 0.8f
+            m *= Learner.mult(v.name)
             val w = v.w * m
             if (v.side > 0) {
                 buy += w
@@ -332,14 +531,15 @@ object Strategy {
         }
 
         val side = if (buy > sell) 1 else if (sell > buy) -1 else 0
-        if (side == 0) return Decision(0, "No clean setup ($regimeTag, Q${q.score})", q.score)
+        if (side == 0) return Decision(0, "No clean setup ($regimeTag, $htfTag, Q${q.score})", q.score)
 
         val win = max(buy, sell)
         val lose = min(buy, sell)
         val names = if (side > 0) bNames else sNames
-        if (lose > 0.35f * win) return Decision(0, "Signals conflict ($regimeTag, Q${q.score})", q.score)
-        if (win < p.minScore || names.size < p.minVotes) {
-            return Decision(0, "Weak setup ${"%.1f".format(win)}/${p.minScore} ${names.joinToString("+")} (Q${q.score})", q.score)
+        val need = p.minScore + bump
+        if (lose > p.conflict * win) return Decision(0, "Signals conflict ($regimeTag, Q${q.score})", q.score)
+        if (win < need || names.size < p.minVotes) {
+            return Decision(0, "Weak setup ${"%.1f".format(win)}/${"%.1f".format(need)} ${names.joinToString("+")} (Q${q.score})", q.score)
         }
         val r = x.rsi[n - 1]
         if (side > 0 && r > 80f) return Decision(0, "BUY blocked: RSI ${r.toInt()} exhausted", q.score)
@@ -348,12 +548,20 @@ object Strategy {
             val dir = if (x.e9[n - 1] > x.e21[n - 1]) 1 else -1
             if (side != dir) return Decision(0, "Counter-trend in strong trend", q.score)
         }
+        // do not chase a candle that already ran very far
+        val lastClosed = c[n - 1]
+        if (body(lastClosed) > 2.2f * atr && (lastClosed.green == (side > 0))) {
+            return Decision(0, "Not chasing a big candle", q.score)
+        }
+        if (p.htfStrict && htf != 0 && side != htf && win < need + 1.0f) {
+            return Decision(0, "Against $htfTag - need a stronger setup", q.score)
+        }
 
         val tag = if (side > 0) "BUY" else "SELL"
         return Decision(
             side,
-            "$tag ${"%.1f".format(win)} ${names.joinToString("+")} | $regimeTag Q${q.score}",
-            q.score, win
+            "$tag ${"%.1f".format(win)} ${names.joinToString("+")} | $regimeTag $htfTag Q${q.score}",
+            q.score, win, names.toList()
         )
     }
 }
