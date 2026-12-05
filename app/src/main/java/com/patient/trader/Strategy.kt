@@ -1,5 +1,6 @@
 package com.patient.trader
 
+import android.content.Context
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -85,6 +86,38 @@ object Learner {
         w.clear()
         l.clear()
     }
+
+    private const val PREFS = "patient_learner"
+
+    /**
+     * Keeps what the strategies learned between sessions. Results from earlier sessions are loaded at 70%
+     * weight, so today's results count more than yesterday's, and yesterday's more than last month's.
+     */
+    @Synchronized
+    fun save(ctx: Context) {
+        val sb = StringBuilder()
+        for (n in w.keys + l.keys.filter { it !in w.keys }) {
+            sb.append(n).append('=').append(w[n] ?: 0f).append(',').append(l[n] ?: 0f).append(';')
+        }
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("memory", sb.toString()).apply()
+    }
+
+    @Synchronized
+    fun load(ctx: Context) {
+        val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("memory", null) ?: return
+        w.clear()
+        l.clear()
+        for (part in raw.split(';')) {
+            val eq = part.indexOf('=')
+            if (eq <= 0) continue
+            val nums = part.substring(eq + 1).split(',')
+            if (nums.size < 2) continue
+            val a = nums[0].toFloatOrNull() ?: continue
+            val b = nums[1].toFloatOrNull() ?: continue
+            w[part.substring(0, eq)] = a * 0.7f
+            l[part.substring(0, eq)] = b * 0.7f
+        }
+    }
 }
 
 object Strategy {
@@ -109,8 +142,31 @@ object Strategy {
         { x -> liquiditySweep(x) },
         { x -> starPattern(x) },
         { x -> insideBreak(x) },
-        { x -> rsiDivergence(x) }
+        { x -> rsiDivergence(x) },
+        // candle patterns judged in context + market-structure strategies
+        { x -> Patterns.reversal(x) },
+        { x -> Patterns.continuation(x) },
+        { x -> Structure.bos(x) },
+        { x -> Structure.choch(x) },
+        { x -> Structure.fvg(x) },
+        { x -> Structure.orderBlock(x) },
+        { x -> Structure.squeeze(x) }
     )
+
+    private val patternNames = setOf(
+        "Hammer", "Shooting star", "Tweezer", "Piercing", "Dark cloud", "Harami", "Exhaustion",
+        "3 soldiers", "3 crows", "Rising 3", "Falling 3", "Bull flag", "Bear flag", "Marubozu"
+    )
+    private val structNames = setOf("BOS", "CHoCH", "FVG", "Order block", "Squeeze fire")
+
+    /** Indicator votes, pattern votes and structure votes agreeing = independent confirmation. */
+    private fun families(names: List<String>): Int {
+        var f = 0
+        if (names.any { it !in patternNames && it !in structNames }) f++
+        if (names.any { it in patternNames }) f++
+        if (names.any { it in structNames }) f++
+        return f
+    }
 
     // ------------------------------------------------------------ strategies
 
@@ -552,9 +608,12 @@ object Strategy {
         val side = if (buy > sell) 1 else if (sell > buy) -1 else 0
         if (side == 0) return Decision(0, "No clean setup ($regimeTag, $htfTag, Q${q.score})", q.score)
 
+        val names = if (side > 0) bNames else sNames
+        val fam = families(names)
+        val conf = if (fam >= 3) 1.12f else if (fam == 2) 1.04f else 1f
+        if (side > 0) buy *= conf else sell *= conf
         val win = max(buy, sell)
         val lose = min(buy, sell)
-        val names = if (side > 0) bNames else sNames
         val need = p.minScore + bump
         if (lose > p.conflict * win) return Decision(0, "Signals conflict ($regimeTag, Q${q.score})", q.score)
         if (win < need || names.size < p.minVotes) {

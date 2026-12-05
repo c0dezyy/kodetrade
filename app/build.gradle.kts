@@ -11,8 +11,8 @@ android {
         applicationId = "com.patient.trader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 34
-        versionName = "3.4"
+        versionCode = 37
+        versionName = "3.7"
     }
 
     buildTypes {

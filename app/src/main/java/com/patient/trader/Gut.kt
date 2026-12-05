@@ -220,12 +220,15 @@ object Gut {
 
         // ---- 1. live confirmation of a classic / ride setup ----
         val ol = outlookOf(c, atr)
+        val sp = Speed.read(candles, now)
         if (base.side != 0) {
             val bad = liveBad(base.side)
             if (bad != null) return Decision(0, "WAIT live: $bad", q.score)
             val ob = outlookBlock(ol, f, atr, base.side, vel)
             if (ob != null) return Decision(0, "WAIT $ob", q.score)
-            return base.copy(reason = base.reason + " | live ok | " + ol.tag, gut = true)
+            val sg = Speed.gate(sp, base.side)
+            if (sg != null) return Decision(0, "WAIT $sg", q.score)
+            return base.copy(reason = base.reason + " | live ok | " + ol.tag + " | " + sp.tag(), gut = true)
         }
 
         // ---- 2. instinct (no classic setup) ----
@@ -263,7 +266,9 @@ object Gut {
             if (side < 0 && rsi < 22f) continue
             if (liveBad(side) != null) continue
             if (outlookBlock(ol, f, atr, side, vel) != null) continue
-            val oBonus = if (ol.dir == side) 0.08f * (if (ol.dir == ol.prev) ol.cont else ol.flip) else -0.04f
+            if (Speed.gate(sp, side) != null) continue
+            val oBonus = (if (ol.dir == side) 0.08f * (if (ol.dir == ol.prev) ol.cont else ol.flip) else -0.04f) +
+                Speed.bonus(sp, side)
             if (tsec >= 60 && htf != side) continue
             val vs = v * side / atr
             if (vs < 0.05f) continue

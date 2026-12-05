@@ -37,6 +37,10 @@ object Sneak {
         return last.second - old.second
     }
 
+    /** Signed price change over about the last windowMs, null without enough live data. */
+    @Synchronized
+    fun velocity(now: Long, windowMs: Long): Float? = vel(now, windowMs)
+
     /** How fast the price is moving right now (absolute change over ~windowMs), null without live data. */
     @Synchronized
     fun speed(now: Long, windowMs: Long): Float? {
@@ -121,6 +125,7 @@ object Sneak {
         if (rg > 0.6f * atr && against > 0.5f * rg) return null
         val v = vel(now, 1500L)
         if (v != null && v * dir / atr < -0.03f) return null
+        if (Speed.gate(Speed.read(candles, now), dir) != null) return null
 
         val conv = (0.3f + 0.15f * (er - 0.35f) / 0.4f + 0.1f * (if (htf == dir) 1f else 0f) +
             0.1f * (bodies.sum() / 3f).coerceAtMost(1f)).coerceIn(0f, 1f)
@@ -149,6 +154,9 @@ object Sneak {
         if (push > 1.2f) return null                                      // spike: do not chase
         val v2 = vel(now, 350L)
         if (v2 != null && v2 * dir < 0f) return null                      // the push is already stalling / turning
+        val sp = Speed.read(candles, now)
+        if (Speed.gate(sp, dir) != null) return null                      // slowing, turning or spiking
+        if (sp.live && sp.dir == dir && sp.state == "STALL") return null  // the push ran out of steam
 
         val mv = (f.close - f.open) * dir / atr
         if (mv < 0.05f || mv > 1.4f) return null                           // live candle must agree, not be stretched

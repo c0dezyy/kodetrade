@@ -74,3 +74,13 @@ download `PatientTrader-debug-apk` from the run's Artifacts.
 - Market hunting never gives up: it scrolls the list both ways, rejects bad markets, and restarts the whole scan cycle (rejected markets are retried after 4 min).
 - A new market is accepted only if >=70% of the observed samples were clean and short candles stayed under 50%.
 - Candle reader: splits touching candles and retries with looser colours when few candles are found.
+
+## v3.7 - sharper detection, speed, structure strategies, market potential
+- **Candle detection (CandleReader.kt):** three reads per frame (strict colours, loose colours, and a palette learned from the chart's own green/red) and the best one is kept, scored by candle count x spacing regularity. Full-height lines (crosshair / grid) are no longer taken for candles. A 0..1 read confidence is kept in `CandleReader.confidence`.
+- **Candle patterns (Patterns.kt):** hammer, shooting star, tweezer, piercing line, dark cloud, harami, exhaustion, three soldiers / crows, rising / falling three methods, bull / bear flag, marubozu. Reversal patterns count only after a leg and at a location (swing level, Bollinger band, RSI extreme); continuation patterns need the trend and higher timeframe to agree.
+- **Structure strategies (Structure.kt):** break of structure, change of character, fair value gap retest, order block retest, squeeze release. Now 25 strategies vote.
+- **Confluence:** when indicator votes, pattern votes and structure votes agree on one side, the weight is raised (+4% for two families, +12% for three).
+- **Speed detection (Speed.kt):** price speed over 0.4 s / 1.2 s / 3 s in ATR per second, acceleration, and candle pace (forming candle range projected to the candle end). States SURGE / STEADY / STALL / TURN / DEAD. Entries are blocked when speed is turning or running against the trade, or spiking; a surge adds conviction, a stalling push removes it. Shown in the log as `spd STATE x.xxATR/s paceN`.
+- **Market potential (Potential.kt):** long candles and runs of long candles in one direction (several sequences = the market trends in bursts) mark a market as having potential. Such a market is no longer rejected as "many short candles" / "slow", is accepted with a lower clean-share bar, gets 3x longer before "no setups" triggers a change, and a rejected market with potential is retried after 1 min instead of 4 and preferred in the list. A spike cancels potential.
+- **Seq ride (new entry):** 2+ solid candles running one way in a market with potential, clean wicks, not exhausted or stretched, live candle and speed agree.
+- **Memory between sessions:** what each strategy learned is saved and loaded at 70% weight, so recent results count more than older ones. RESET clears it.
