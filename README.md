@@ -99,3 +99,10 @@ download `PatientTrader-debug-apk` from the run's Artifacts.
 | Long candle size | 1.1 - 1.9 ATR | 0.9 - 2.2 | 0.7 - 2.6 |
 | Max give-back | 18% | 25% | 33% |
 | Against higher timeframe | never, trend must agree | no | allowed |
+
+## v3.9 - win / loss counter fix
+- BUY and SELL are judged by exactly the same rule: a win counts W, a loss counts L, whichever button was pressed.
+- A lower balance right after a trade is no longer read as a loss by itself: the stake leaves the balance when the trade opens and the payout of a win lands a moment after it ends. It counts as L only when the chart agrees, or when the balance stays lower for 2.5 s (max 8 s wait). A rise counts W at once.
+- A balance that jumps by more than half is treated as an OCR misread and the chart decides.
+- Chart fallback: a 1-pixel move now counts (it needed 2 px before, so short trades were often counted as neither W nor L).
+- The log line still shows how each trade was judged: `bal`, `chart` or `paper`.

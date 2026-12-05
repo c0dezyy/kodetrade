@@ -71,6 +71,7 @@ class OverlayService : Service() {
         var exitPrice = Double.NaN
         var exitPix = Float.NaN
         var firstJudgeAt = 0L        // when settle() first looked at this trade (balance may still be updating)
+        var lowSeenAt = 0L           // when the balance first looked lower than before the trade (may just be the stake)
     }
 
     private val modes = listOf(
@@ -956,7 +957,7 @@ class OverlayService : Service() {
         if (!pt.exitPrice.isNaN() && !pt.entryPrice.isNaN()) d = (pt.exitPrice - pt.entryPrice) * pt.side
         else if (!pt.exitPix.isNaN()) {
             d = ((pt.exitPix - pt.entryPix) * pt.side).toDouble()
-            minMove = 1.0
+            minMove = 0.5
         }
         if (d.isNaN()) return 0
         return if (d > minMove) 1 else if (d < -minMove) -1 else 0
@@ -968,25 +969,29 @@ class OverlayService : Service() {
         var res = 0
         var detail = ""
         val chart = chartVerdict(pt)
-        // 1) LIVE: the balance is the truth once it has changed
+        // 1) LIVE: the balance is the truth once it has changed (same rule for BUY and SELL)
         if (pt.live) {
             val b = info?.balance ?: -1.0
-            if (b > 0 && pt.balance0 > 0) {
+            // a balance that jumped by more than half is an OCR misread: ignore it, the chart decides
+            if (b > 0 && pt.balance0 > 0 && Math.abs(b - pt.balance0) <= 0.5 * pt.balance0) {
                 val diff = b - pt.balance0
                 if (diff > 0.005) {
                     res = 1
                     detail = String.format("%+.2f bal", diff)
                 } else if (diff < -0.005) {
-                    res = -1
-                    detail = String.format("%+.2f bal", diff)
-                    // The stake is taken when the trade opens and the payout comes back a moment after it
-                    // ends (a SELL win was being read as L while the payout was still on its way).
-                    // A "lost" balance that contradicts a clear winning chart is not final yet: wait.
-                    if (chart > 0 && nowMs - pt.firstJudgeAt < 6000L) return
-                    // still no payout after waiting, chart clearly won: the chart decides
-                    if (chart > 0) {
-                        res = 1
+                    // The stake leaves the balance when the trade opens and the payout of a WIN lands a moment
+                    // after it ends. A lower balance is a LOSS only when the chart agrees, or when it stays lower.
+                    if (pt.lowSeenAt == 0L) pt.lowSeenAt = nowMs
+                    val waited = nowMs - pt.firstJudgeAt
+                    val stayed = nowMs - pt.lowSeenAt >= 2500L
+                    if (chart < 0 || (chart == 0 && stayed) || waited >= 8000L && chart <= 0) {
+                        res = -1
+                        detail = String.format("%+.2f bal", diff)
+                    } else if (chart > 0 && waited >= 6000L) {
+                        res = 1                      // still no payout after waiting, chart clearly won
                         detail = "chart (balance late)"
+                    } else {
+                        return                       // payout may still be on its way: look again next tick
                     }
                 }
                 if (!detail.startsWith("chart")) balance = b
