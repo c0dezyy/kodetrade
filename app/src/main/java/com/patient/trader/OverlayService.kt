@@ -40,12 +40,13 @@ class OverlayService : Service() {
         private const val OCR_EVERY_MS = 2000L
         private const val MIN_PAYOUT = 80
         private const val POOR_Q = 42
-        private const val POOR_FOR_MS = 15000L
-        private const val NO_SETUP_MS = 150000L
+        private const val POOR_FOR_MS = 8000L
+        private const val NO_SETUP_MS = 60000L
         private const val NO_CANDLES_MS = 20000L
-        private const val RISKY_FOR_MS = 8000L
+        private const val RISKY_FOR_MS = 5000L
         private const val BAD_MARKET_MS = 600000L
-        private const val MAX_SWITCHES = 6
+        private const val MAX_SWITCHES = 14
+        private const val CHOP_FOR_MS = 5000L
         private const val EVAL_MS = 15000L
         private const val ZOOM_MIN = 28          // fewer candles than this = zoom out
         private const val ZOOM_MAX = 80          // more candles than this = zoom in
@@ -56,13 +57,18 @@ class OverlayService : Service() {
 
     private class Pending(
         val side: Int,
-        val entryPrice: Double,
+        val entryPrice: Double,       // from the price axis (NaN when the axis was not readable)
+        val entryPix: Float,          // candle close in chart pixels (always available)
         val balance0: Double,
         val live: Boolean,
-        val checkAt: Long,
+        val expireAt: Long,           // when the trade ends
+        val checkAt: Long,            // when the result is judged
         val names: List<String>,
         val slot: Long
-    )
+    ) {
+        var exitPrice = Double.NaN
+        var exitPix = Float.NaN
+    }
 
     private val modes = listOf(
         Params(4.6f, 3, 62, "SAFE", 0.25f, true, 0.78f, 0.80f, 2),
@@ -155,6 +161,12 @@ class OverlayService : Service() {
     @Volatile private var zoomInvert = false
     @Volatile private var zoomChecked = true
     @Volatile private var streakSince = 0L
+    @Volatile private var mktW = 0               // wins / losses on THIS market
+    @Volatile private var mktL = 0
+    @Volatile private var choppySince = 0L
+    @Volatile private var switchAfterLoss = false
+    @Volatile private var msCycles = 0
+    @Volatile private var lastResult = "-"       // shown in the title line
     private lateinit var controlsBox: LinearLayout
     private lateinit var autoMktBtn: Button
     private lateinit var copyBtn: Button
@@ -410,7 +422,7 @@ class OverlayService : Service() {
         return b
     }
 
-    private fun hdr() = "≡ PatientTrader  W$wins L$losses · tap=menu"
+    private fun hdr() = "≡ PatientTrader  W$wins L$losses · $lastResult · tap=menu"
 
     private fun buildOverlay() {
         val m = realMetrics()
@@ -605,6 +617,10 @@ class OverlayService : Service() {
             slotId = -1L
             ms = 0
             ts = 0
+            mktW = 0
+            mktL = 0
+            choppySince = 0L
+            switchAfterLoss = false
             timeFails = 0
             timeBrokenUntil = 0L
             zoomTries = 0
@@ -783,6 +799,11 @@ class OverlayService : Service() {
         Gut.reset()
         CopyFeed.clear()
         Learner.reset()
+        mktW = 0
+        mktL = 0
+        choppySince = 0L
+        switchAfterLoss = false
+        lastResult = "-"
     }
 
     private fun buzz() {
@@ -838,7 +859,7 @@ class OverlayService : Service() {
             } catch (t: Throwable) {
                 say("Error: ${t.javaClass.simpleName}")
             }
-            worker?.postDelayed(this, TICK_MS)
+            worker?.postDelayed(this, if (tradeSetting in 1..5) 50L else TICK_MS)
         }
     }
 
@@ -904,20 +925,30 @@ class OverlayService : Service() {
         pending = null
         var res = 0
         var detail = ""
+        // 1) LIVE: the balance is the truth once it has changed
         if (pt.live) {
             val b = info?.balance ?: -1.0
             if (b > 0 && pt.balance0 > 0) {
                 val diff = b - pt.balance0
-                res = if (diff > 0.005) 1 else if (diff < -0.005) -1 else 0
-                detail = String.format("%+.2f", diff)
+                if (diff > 0.005) {
+                    res = 1
+                    detail = String.format("%+.2f bal", diff)
+                } else if (diff < -0.005) {
+                    res = -1
+                    detail = String.format("%+.2f bal", diff)
+                }
                 balance = b
             }
-        } else {
-            val p1 = priceOf(candles)
-            if (!p1.isNaN() && !pt.entryPrice.isNaN()) {
-                val diff = (p1 - pt.entryPrice) * pt.side
-                res = if (diff > 0) 1 else if (diff < 0) -1 else 0
-                detail = "(paper)"
+        }
+        // 2) balance hidden / unchanged: judge by the chart, entry price vs the price at expiry
+        if (res == 0) {
+            var d = Double.NaN
+            if (!pt.exitPrice.isNaN() && !pt.entryPrice.isNaN()) d = (pt.exitPrice - pt.entryPrice) * pt.side
+            else if (!pt.exitPix.isNaN()) d = ((pt.exitPix - pt.entryPix) * pt.side).toDouble()
+            if (!d.isNaN()) {
+                val minMove = if (pt.exitPrice.isNaN() || pt.entryPrice.isNaN()) 1.0 else 0.0
+                res = if (d > minMove) 1 else if (d < -minMove) -1 else 0
+                detail = if (pt.live) "chart" else "paper"
             }
         }
         if (pt.slot == slotId) {
@@ -926,20 +957,26 @@ class OverlayService : Service() {
         }
         if (res > 0) {
             wins++
+            mktW++
             lossStreak = 0
             bump = (bump - 0.2f).coerceAtLeast(0f)
             Learner.record(pt.names, true)
         } else if (res < 0) {
             losses++
+            mktL++
             lossStreak++
             bump = (bump + 0.35f).coerceAtMost(1.05f)
             Learner.record(pt.names, false)
             // a disciplined trader takes a breath after a loss
-            cooldownUntil = maxOf(cooldownUntil, System.currentTimeMillis() + 5000L)
+            cooldownUntil = maxOf(cooldownUntil, System.currentTimeMillis() + 3000L)
+            // losing on this market: do not hesitate, change it
+            if (mktL >= 2 && mktL > mktW) switchAfterLoss = true
+            else if (Sneak.choppy(candles) != null) switchAfterLoss = true
         }
         val nm = if (pt.side > 0) "BUY" else "SELL"
-        val word = if (res > 0) "WIN" else if (res < 0) "LOSS" else "RESULT ?"
+        val word = if (res > 0) "WIN" else if (res < 0) "LOSS" else "TIE/?"
         lastAct = "$word $nm"
+        lastResult = "$word $nm"
         say("$word $nm $detail  W$wins L$losses")
 
         if (losses >= lossLimit) {
@@ -966,6 +1003,7 @@ class OverlayService : Service() {
         msTries = 0
         msScrolls = 0
         msSwitches = 0
+        msCycles = 0
         msRetap = 0
         msListSig = ""
         msNew = null
@@ -1074,8 +1112,15 @@ class OverlayService : Service() {
         if (nm != null) badMarkets[nm] = now + BAD_MARKET_MS
         msSwitches++
         if (msSwitches >= MAX_SWITCHES) {
-            marketFail("tried $msSwitches markets and none looked safe")
-            return
+            // keep hunting: forget the rejects once, and only give up after 3 full rounds
+            msCycles++
+            if (msCycles >= 3) {
+                marketFail("tried ${msCycles * MAX_SWITCHES} markets and none looked safe")
+                return
+            }
+            badMarkets.clear()
+            triedNow.clear()
+            msSwitches = 0
         }
         ms = 1
         msTries = 0
@@ -1122,7 +1167,8 @@ class OverlayService : Service() {
         if (candles.size >= MIN_CANDLES) {
             val q = MarketQuality.assess(candles)
             lastQuality = q.score
-            val good = !q.block && q.score >= modes[modeIdx].minQuality + 6
+            val chopNew = Sneak.choppy(candles)
+            val good = !q.block && q.score >= modes[modeIdx].minQuality + 6 && chopNew == null
             if (good) {
                 if (msGoodSince == 0L) msGoodSince = now
                 msBadSince = 0L
@@ -1130,9 +1176,13 @@ class OverlayService : Service() {
                 msGoodSince = 0L
                 if (msBadSince == 0L) msBadSince = now
             }
-            if (msGoodSince != 0L && now - msGoodSince >= 4000L && !(po in 1 until MIN_PAYOUT)) {
+            if (msGoodSince != 0L && now - msGoodSince >= 3000L && !(po in 1 until MIN_PAYOUT)) {
                 ms = 0
                 msSwitches = 0
+                mktW = 0
+                mktL = 0
+                choppySince = 0L
+                switchAfterLoss = false
                 val nm = si.pair ?: msNew ?: "?"
                 lastAct = "MKT $nm"
                 lastSetupAt = now
@@ -1181,6 +1231,7 @@ class OverlayService : Service() {
         if (tradeSetting > 0) return snap(tradeSetting)
         val raw = when {
             d == null -> tf.toDouble()
+            d.names.contains("Gut sneak") -> tf * 0.75
             d.gut -> tf * 0.5
             d.ride -> tf * 1.5
             else -> tf.toDouble()
@@ -1493,7 +1544,16 @@ class OverlayService : Service() {
 
         // ---- result of the previous trade ----
         val pt = pending
+        if (pt != null && pt.exitPix.isNaN() && now >= pt.expireAt && candles.isNotEmpty()) {
+            pt.exitPix = candles.last().close          // the price at the moment the trade ended
+            pt.exitPrice = priceOf(candles)
+        }
         if (pt != null && now >= pt.checkAt) settle(pt, candles)
+        if (running && switchAfterLoss && pending == null) {
+            switchAfterLoss = false
+            changeMarket("lost $mktL on this market (W$mktW L$mktL)")
+            return
+        }
         if (!running) return
 
         if (candles.isEmpty()) {
@@ -1542,6 +1602,7 @@ class OverlayService : Service() {
             slotWon = false
         }
         Gut.observe(slotNow, now, candles.last().close)
+        Sneak.observe(now, candles.last().close)
         val prm = modes[modeIdx]
         val tsec0 = tsecFor(null, tf, now)
         val base = Strategy.decide(candles, prm, bump)
@@ -1562,6 +1623,24 @@ class OverlayService : Service() {
             }
         }
 
+        // ---- going back and forth? no entries, and leave if it stays that way ----
+        val chop = Sneak.choppy(candles)
+        if (chop != null) {
+            if (choppySince == 0L) choppySince = now
+            if (d.side != 0) d = Decision(0, "WAIT market going back and forth: $chop", d.quality)
+        } else {
+            choppySince = 0L
+        }
+        // ---- sneak in when candles run consistently one way; ultra-fast for 3 s style trades ----
+        val q0 = d.quality
+        if (tradeSetting in 1..5) {
+            val u = Sneak.ultra(candles, prm, bump, now, lossStreak, q0)
+            d = u ?: Decision(0, "FAST ${tradeSetting}s: waiting for a clean push (${chop ?: d.reason})", q0)
+        } else if (d.side == 0) {
+            val sn = Sneak.trend(candles, prm, bump, now, lossStreak, q0)
+            if (sn != null) d = sn
+        }
+
         lastQuality = d.quality
         if (d.quality in 1 until POOR_Q) {
             if (poorSince == 0L) poorSince = now
@@ -1580,6 +1659,8 @@ class OverlayService : Service() {
         if (pending == null && now >= cooldownUntil) {
             val po = si?.payout ?: 0
             val why = when {
+                choppySince != 0L && now - choppySince >= (if (mktL > 0) CHOP_FOR_MS / 2 else CHOP_FOR_MS) ->
+                    "market going back and forth ($chop)"
                 riskySince != 0L && now - riskySince >= RISKY_FOR_MS -> "market is very risky (spikes / flat / chop)"
                 poorSince != 0L && now - poorSince >= POOR_FOR_MS -> "candles are poor"
                 now - lastSetupAt >= NO_SETUP_MS -> "no setups for ${NO_SETUP_MS / 1000}s"
@@ -1606,7 +1687,8 @@ class OverlayService : Service() {
         val into = CandleClock.into(now)
         // entry window: live decisions may fire any time in the candle, but only while enough of the
         // candle is left for the trade time (so the live read is still valid when the trade runs)
-        val lo = if (d.gut) 1000L else if (d.ride) 1500L else 300L
+        val ultra = d.names.contains("Gut ultra")
+        val lo = if (ultra) 250L else if (d.gut) 1000L else if (d.ride) 1500L else 300L
         val hi = if (d.gut) maxOf(minOf(tf * 850L, tfMs - tsMs * 6 / 10), 2500L)
         else if (d.ride) (tf * 550L).coerceIn(4000L, 40000L) else entryEndMs(tf)
         if (into < lo || into > hi) {
@@ -1623,7 +1705,7 @@ class OverlayService : Service() {
         }
         // confirmation is measured in time, not ticks, so a faster loop does not make it less careful
         val isGut = d.names.any { it.startsWith("Gut") }
-        val needMs = (if (isGut) 350L else 450L) + (1 - modeIdx) * 150L
+        val needMs = if (ultra) 150L else (if (isGut) 350L else 450L) + (1 - modeIdx) * 150L
         if (streak < 2 || now - streakSince < needMs) {
             say("$name confirming... ${d.reason}")
             return
@@ -1666,20 +1748,22 @@ class OverlayService : Service() {
         slotSide = d.side
         slotWon = false
         if (d.names.contains("Copy")) CopyFeed.current(now, si?.pair)?.let { CopyFeed.consume(it) }
-        cooldownUntil = now + tsMs + 2000L
+        val fastTrade = tsec <= 5
+        cooldownUntil = now + tsMs + (if (fastTrade) 700L else 1500L)
         streak = 0
         lastSide = 0
         val count = tradesDone
-        val checkAt = now + tsMs + 3000L
+        val expireAt = now + tsMs + 400L          // tap latency
+        val checkAt = expireAt + 2200L            // let the balance update before judging
 
         if (demo) {
             // signal only: price the entry from this same frame so the signal can be paper-scored
             readScreen(f, fresh)
-            pending = Pending(d.side, priceOf(candles), -1.0, false, checkAt, d.names, slot)
+            pending = Pending(d.side, priceOf(candles), candles.last().close, -1.0, false, expireAt, checkAt, d.names, slot)
             say("SIGNAL $name #$count (no tap) - ${d.reason}")
             return
         }
-        pending = Pending(d.side, Double.NaN, balance, true, checkAt, d.names, slot)
+        pending = Pending(d.side, priceOf(candles), candles.last().close, balance, true, expireAt, checkAt, d.names, slot)
         val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date(now)) +
             " @" + (into / 1000) + "s/" + tf + "s"
         ui.post {

@@ -39,6 +39,7 @@ object Gut {
     fun reset() {
         hist.clear()
         histSlot = -1L
+        Sneak.reset()
     }
 
     /** Price change over about the last windowMs, or null when there is not enough live data yet. */
