@@ -11,7 +11,8 @@ data class Decision(
     val quality: Int = 0,
     val score: Float = 0f,
     val names: List<String> = emptyList(),
-    val ride: Boolean = false      // trend-ride entry: may enter later in the candle
+    val ride: Boolean = false,     // trend-ride entry: may enter later in the candle
+    val gut: Boolean = false       // decided on the live (forming) candle: may enter any time in the candle
 )
 
 /**
