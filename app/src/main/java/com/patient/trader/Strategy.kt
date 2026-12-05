@@ -26,7 +26,9 @@ class Params(
     val label: String,
     val conflict: Float,
     val htfStrict: Boolean,
-    val rideMin: Float
+    val rideMin: Float,
+    val gutMin: Float = 0.7f,      // conviction needed for a pure live instinct entry
+    val perCandle: Int = 2         // max trades inside one candle
 )
 
 /** kind: 1 = trend following, -1 = reversal / mean reversion */
