@@ -34,9 +34,10 @@ class MainActivity : Activity() {
             "1) Allow drawing over other apps.\n" +
             "2) Turn on the PatientTrader accessibility service (needed for auto tap). " +
             "If Android says 'restricted setting', open Settings > Apps > PatientTrader > menu > Allow restricted settings.\n" +
-            "3) Tap Start overlay, accept screen capture, then open Pocket Option.\n" +
-            "4) Drag the BUY circle onto the Pocket Option Buy button and the SELL circle onto the Sell button.\n" +
-            "5) Press START in the floating panel. It begins in DEMO mode (no taps). Tap DEMO to switch to LIVE.\n\n"
+            "3) Tap Start overlay, accept screen capture, then open your trading app.\n" +
+            "4) Drag the BUY circle onto the Buy button and the SELL circle onto the Sell button.\n" +
+            "5) Press START in the floating panel. It begins in DEMO mode (signals only, no taps). Tap DEMO to switch to LIVE.\n" +
+            "6) Leave Candle TF and Trade sec at 0 so the app reads them from the screen. MKT: AUTO lets it change to a better market by itself.\n\n"
         root.addView(info)
 
         fun add(text: String, action: () -> Unit) {

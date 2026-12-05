@@ -29,3 +29,8 @@ android {
         jvmTarget = "17"
     }
 }
+
+dependencies {
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+    implementation("com.google.android.gms:play-services-tasks:18.2.0")
+}

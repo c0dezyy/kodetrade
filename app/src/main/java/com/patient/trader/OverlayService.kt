@@ -32,13 +32,32 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 
-internal class Frame(val bytes: ByteArray, val w: Int, val h: Int, val stride: Int)
-
 class OverlayService : Service() {
 
     companion object {
-        private const val MAX_TRADES = 10   // per START press
+        private const val OCR_EVERY_MS = 2500L
+        private const val MIN_PAYOUT = 80
+        private const val POOR_Q = 42
+        private const val POOR_FOR_MS = 15000L
+        private const val NO_SETUP_MS = 150000L
+        private const val MAX_LOSS_STREAK = 3
+        private const val SWITCH_COOLDOWN_MS = 60000L
+        private const val ACCEPT_Q = 55
     }
+
+    private class Pending(
+        val side: Int,
+        val entryPrice: Double,
+        val balance0: Double,
+        val live: Boolean,
+        val checkAt: Long
+    )
+
+    private val modes = listOf(
+        Params(4.2f, 3, 60, "SAFE"),
+        Params(3.2f, 2, 50, "BALANCED"),
+        Params(2.4f, 2, 40, "ACTIVE")
+    )
 
     private lateinit var wm: WindowManager
     private val ui = Handler(Looper.getMainLooper())
@@ -64,17 +83,45 @@ class OverlayService : Service() {
     private lateinit var tradeEt: EditText
     private lateinit var modeBtn: Button
 
+    private lateinit var infoTv: TextView
+    private lateinit var maxEt: EditText
+    private lateinit var slEt: EditText
+    private lateinit var mktBtn: Button
+    private lateinit var strictBtn: Button
+    private var switcher: MarketSwitcher? = null
+
     @Volatile private var running = false
     @Volatile private var demo = true
-    @Volatile private var tfSec = 60
-    @Volatile private var tradeSec = 60
+    @Volatile private var tfSetting = 0        // 0 = auto-detect from the screen
+    @Volatile private var tradeSetting = 0     // 0 = read from the order panel
+    @Volatile private var autoTradeSec = 0
+    @Volatile private var maxTrades = 10
+    @Volatile private var slPct = 10
+    @Volatile private var modeIdx = 1
+    @Volatile private var autoMarket = false
+    @Volatile private var switching = false
     @Volatile private var masks: List<Rect> = emptyList()
     @Volatile private var circleRects: List<Rect> = emptyList()
     @Volatile private var tradesDone = 0
     @Volatile private var streak = 0
     @Volatile private var lastSide = 0
     @Volatile private var lastTradeSlot = -1L
-    @Volatile private var cooldownUntil = 0L
+    @Volatile private var cooldownUntil = 0L   // ms
+
+    @Volatile private var info: ScreenInfo? = null
+    @Volatile private var lastOcrAt = 0L
+    @Volatile private var lastPitch = 0f
+    @Volatile private var balance = -1.0
+    @Volatile private var startBalance = -1.0
+    @Volatile private var wins = 0
+    @Volatile private var losses = 0
+    @Volatile private var lossStreak = 0
+    @Volatile private var pending: Pending? = null
+    @Volatile private var poorSince = 0L
+    @Volatile private var lastSetupAt = 0L
+    @Volatile private var noCandlesSince = 0L
+    @Volatile private var nextSwitchAt = 0L
+    @Volatile private var lastQuality = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -101,6 +148,13 @@ class OverlayService : Service() {
             buildOverlay()
             thread = HandlerThread("pt-worker").also { it.start() }
             worker = Handler(thread!!.looper)
+            switcher = MarketSwitcher(
+                frame = { grab() },
+                stopped = { !running },
+                masks = { circleRects },
+                candles = { fr, si -> readCandles(fr, si) },
+                say = { t -> say(t) }
+            )
             worker!!.post(tick)
             ui.post(maskTick)
         } catch (t: Throwable) {
@@ -172,7 +226,7 @@ class OverlayService : Service() {
                 val buf = p.buffer
                 val bytes = ByteArray(buf.remaining())
                 buf.get(bytes)
-                lastFrame = Frame(bytes, img.width, img.height, p.rowStride)
+                lastFrame = Frame(bytes, img.width, img.height, p.rowStride, System.currentTimeMillis())
             } finally {
                 img.close()
             }
@@ -267,7 +321,7 @@ class OverlayService : Service() {
         t.text = label
         t.textSize = 12f
         t.setTextColor(Color.LTGRAY)
-        l.addView(t, LinearLayout.LayoutParams(dp(105), LinearLayout.LayoutParams.WRAP_CONTENT))
+        l.addView(t, LinearLayout.LayoutParams(dp(125), LinearLayout.LayoutParams.WRAP_CONTENT))
         l.addView(et, LinearLayout.LayoutParams(dp(70), LinearLayout.LayoutParams.WRAP_CONTENT))
         return l
     }
@@ -312,10 +366,14 @@ class OverlayService : Service() {
         header.setTextColor(Color.WHITE)
         panel.addView(header)
 
-        tfEt = numberField("60")
-        tradeEt = numberField("60")
-        panel.addView(row("Candle TF (sec)", tfEt))
-        panel.addView(row("Trade time (sec)", tradeEt))
+        tfEt = numberField("0")
+        tradeEt = numberField("0")
+        maxEt = numberField("10")
+        slEt = numberField("10")
+        panel.addView(row("Candle TF (0=auto)", tfEt))
+        panel.addView(row("Trade sec (0=auto)", tradeEt))
+        panel.addView(row("Max trades", maxEt))
+        panel.addView(row("Stop-loss %", slEt))
 
         val startBtn = smallBtn("START", Color.rgb(39, 174, 96))
         val stopBtn = smallBtn("STOP", Color.rgb(192, 57, 43))
@@ -329,24 +387,64 @@ class OverlayService : Service() {
         }
         panel.addView(btnRow)
 
+        mktBtn = smallBtn("MKT: OFF", Color.rgb(127, 140, 141))
+        strictBtn = smallBtn("MODE: BALANCED", Color.rgb(41, 128, 185))
+        val btnRow2 = LinearLayout(this)
+        btnRow2.orientation = LinearLayout.HORIZONTAL
+        for (b in listOf(mktBtn, strictBtn)) {
+            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            lp.setMargins(dp(2), dp(4), dp(2), 0)
+            btnRow2.addView(b, lp)
+        }
+        panel.addView(btnRow2)
+
+        infoTv = TextView(this)
+        infoTv.text = "-"
+        infoTv.textSize = 10f
+        infoTv.setTextColor(Color.rgb(149, 165, 166))
+        infoTv.maxWidth = dp(260)
+        panel.addView(infoTv)
+
         statusTv = TextView(this)
         statusTv.text = "Stopped. Place circles on BUY / SELL, then START."
         statusTv.textSize = 11f
         statusTv.setTextColor(Color.rgb(241, 196, 15))
-        statusTv.maxWidth = dp(230)
+        statusTv.maxWidth = dp(260)
         panel.addView(statusTv)
 
         startBtn.setOnClickListener {
-            tfSec = (tfEt.text.toString().toIntOrNull() ?: 60).coerceIn(5, 3600)
-            tradeSec = (tradeEt.text.toString().toIntOrNull() ?: 60).coerceIn(5, 3600)
+            tfSetting = (tfEt.text.toString().toIntOrNull() ?: 0).coerceIn(0, 3600)
+            tradeSetting = (tradeEt.text.toString().toIntOrNull() ?: 0).coerceIn(0, 3600)
+            maxTrades = (maxEt.text.toString().toIntOrNull() ?: 10).coerceIn(1, 200)
+            slPct = (slEt.text.toString().toIntOrNull() ?: 10).coerceIn(1, 100)
             tradesDone = 0
             streak = 0
             lastSide = 0
             lastTradeSlot = -1L
             cooldownUntil = 0L
+            wins = 0
+            losses = 0
+            lossStreak = 0
+            pending = null
+            info = null
+            startBalance = -1.0
+            poorSince = 0L
+            noCandlesSince = 0L
+            nextSwitchAt = 0L
+            lastSetupAt = System.currentTimeMillis()
+            CandleClock.reset(tfSetting)
             running = true
             setCirclesTouchable(false)
-            statusTv.text = "Running (${if (demo) "DEMO" else "LIVE"}) TF ${tfSec}s ..."
+            statusTv.text = "Running (${if (demo) "DEMO" else "LIVE"}) - reading screen..."
+        }
+        mktBtn.setOnClickListener {
+            autoMarket = !autoMarket
+            mktBtn.text = if (autoMarket) "MKT: AUTO" else "MKT: OFF"
+            mktBtn.setBackgroundColor(if (autoMarket) Color.rgb(142, 68, 173) else Color.rgb(127, 140, 141))
+        }
+        strictBtn.setOnClickListener {
+            modeIdx = (modeIdx + 1) % modes.size
+            strictBtn.text = "MODE: ${modes[modeIdx].label}"
         }
         stopBtn.setOnClickListener {
             running = false
@@ -406,8 +504,150 @@ class OverlayService : Service() {
             } catch (t: Throwable) {
                 say("Error: ${t.javaClass.simpleName}")
             }
-            worker?.postDelayed(this, 1000)
+            worker?.postDelayed(this, 500)
         }
+    }
+
+    // ---------------------------------------------------------------- brain
+
+    private fun tradeSecs(): Int =
+        if (tradeSetting > 0) tradeSetting else if (autoTradeSec > 0) autoTradeSec else 60
+
+    /** How long after a candle opens we are still willing to enter. */
+    private fun entryEndMs(tf: Int): Long = (tf * 250L).coerceIn(2500L, 20000L)
+
+    private fun readScreen(f: Frame, fresh: Boolean) {
+        lastOcrAt = System.currentTimeMillis()
+        val si = ScreenReader.read(f, if (switching) circleRects else masks) ?: return
+        info = si
+        if (fresh) CandleClock.update(si, f.ts, tfSetting, lastPitch)
+        if (si.balance > 0) {
+            balance = si.balance
+            if (startBalance < 0 && running) startBalance = si.balance
+        }
+        if (si.tradeSec > 0) autoTradeSec = si.tradeSec
+    }
+
+    /** Finds the chart area from what the OCR located, then reads the candles in it. */
+    private fun readCandles(f: Frame, si: ScreenInfo?): List<Candle> {
+        val w = f.w
+        val h = f.h
+        var top = (h * 0.12f).toInt()
+        val pb = si?.pairBox
+        if (pb != null) top = maxOf(top, pb.bottom + 4)
+        var right = (w * 0.88f).toInt()
+        if (si != null && si.axisLeft > w * 0.5f) right = minOf(right, si.axisLeft - 6)
+        var bottom = (h * 0.75f).toInt()
+        val ct = circleRects.filter { it.centerY() > h * 0.5f }.minOfOrNull { it.top }
+        if (ct != null) bottom = minOf(bottom, ct - 4)
+        if (bottom - top < h * 0.2f) {
+            top = (h * 0.12f).toInt()
+            bottom = (h * 0.75f).toInt()
+        }
+        return CandleReader.read(f.bytes, f.stride, 0, top, right, bottom, if (switching) circleRects else masks)
+    }
+
+    private fun priceOf(c: List<Candle>): Double {
+        val ax = info?.axis ?: return Double.NaN
+        if (c.isEmpty()) return Double.NaN
+        return ax.price((-c.last().close).toDouble())
+    }
+
+    private fun stopRun(msg: String) {
+        running = false
+        ui.post {
+            setCirclesTouchable(true)
+            statusTv.text = msg
+        }
+    }
+
+    private fun settle(pt: Pending, candles: List<Candle>) {
+        pending = null
+        var res = 0
+        var detail = ""
+        if (pt.live) {
+            val b = info?.balance ?: -1.0
+            if (b > 0 && pt.balance0 > 0) {
+                val diff = b - pt.balance0
+                res = if (diff > 0.005) 1 else if (diff < -0.005) -1 else 0
+                detail = String.format("%+.2f", diff)
+                balance = b
+            }
+        } else {
+            val p1 = priceOf(candles)
+            if (!p1.isNaN() && !pt.entryPrice.isNaN()) {
+                val diff = (p1 - pt.entryPrice) * pt.side
+                res = if (diff > 0) 1 else if (diff < 0) -1 else 0
+                detail = "(paper)"
+            }
+        }
+        if (res > 0) {
+            wins++
+            lossStreak = 0
+        } else if (res < 0) {
+            losses++
+            lossStreak++
+        }
+        val nm = if (pt.side > 0) "BUY" else "SELL"
+        val word = if (res > 0) "WIN" else if (res < 0) "LOSS" else "RESULT ?"
+        say("$word $nm $detail  W$wins L$losses")
+
+        if (pt.live) {
+            if (lossStreak >= MAX_LOSS_STREAK) {
+                stopRun("STOPPED: $MAX_LOSS_STREAK losses in a row. W$wins L$losses")
+            } else if (startBalance > 0 && balance > 0 && balance <= startBalance * (1 - slPct / 100.0)) {
+                stopRun("STOPPED: stop-loss ${slPct}% reached. W$wins L$losses")
+            }
+        }
+    }
+
+    private fun setOverlayHidden(hide: Boolean) {
+        ui.post {
+            val f = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            panelLp.flags = if (hide) panelLp.flags or f else panelLp.flags and f.inv()
+            panel.visibility = if (hide) View.INVISIBLE else View.VISIBLE
+            wm.updateViewLayout(panel, panelLp)
+        }
+        try {
+            Thread.sleep(300)
+        } catch (_: InterruptedException) {
+        }
+    }
+
+    private fun canSwitch(now: Long): Boolean =
+        autoMarket && now >= nextSwitchAt && now >= cooldownUntil && pending == null
+
+    private fun doSwitch(why: String) {
+        switching = true
+        say("Changing market ($why)...")
+        setOverlayHidden(true)
+        val res = try {
+            switcher?.run(info, MIN_PAYOUT, ACCEPT_Q) ?: "Market switch unavailable"
+        } catch (t: Throwable) {
+            "Market switch failed: ${t.javaClass.simpleName}"
+        }
+        setOverlayHidden(false)
+        switching = false
+        val now = System.currentTimeMillis()
+        info = null
+        streak = 0
+        lastSide = 0
+        poorSince = 0L
+        noCandlesSince = 0L
+        lastSetupAt = now
+        nextSwitchAt = now + SWITCH_COOLDOWN_MS
+        say(res)
+    }
+
+    private fun showInfo(si: ScreenInfo?) {
+        val tf = CandleClock.tfSec
+        val into = CandleClock.into(System.currentTimeMillis()) / 1000
+        val sync = if (CandleClock.synced) "sync" else "unsynced"
+        val mk = si?.pair ?: "?"
+        val po = if ((si?.payout ?: 0) > 0) " ${si?.payout}%" else ""
+        val bal = if (balance > 0) " | ${String.format("%,.2f", balance)}" else ""
+        val t = "TF ${tf}s [${CandleClock.source}, $sync] candle ${into}s | $mk$po | Q$lastQuality | W$wins L$losses$bal"
+        ui.post { infoTv.text = t }
     }
 
     private fun step() {
@@ -417,25 +657,62 @@ class OverlayService : Service() {
             say("Waiting for screen frames...")
             return
         }
-        val w = f.w
-        val h = f.h
-        val top = (h * 0.12f).toInt()
-        val bottom = (h * 0.75f).toInt()
-        var right = (w * 0.88f).toInt()
-        for (r in circleRects) {
-            if (r.centerY() in top..bottom) right = minOf(right, r.left - 20)
-        }
-        if (right < (w * 0.3f).toInt()) right = (w * 0.88f).toInt()
+        val now = System.currentTimeMillis()
+        val fresh = now - f.ts < 1500
+        val tf = CandleClock.tfSec
 
-        val candles = CandleReader.read(f.bytes, f.stride, 0, top, right, bottom, masks)
+        // ---- screen understanding (OCR): gentle cadence, never inside the entry window ----
+        val inWin = CandleClock.synced && CandleClock.into(now) < entryEndMs(tf) + 1000
+        val pt0 = pending
+        val resultDue = pt0 != null && now >= pt0.checkAt
+        if (info == null || !CandleClock.synced || resultDue || (!inWin && now - lastOcrAt >= OCR_EVERY_MS)) {
+            readScreen(f, fresh)
+        }
+        val si = info
+
+        val candles = readCandles(f, si)
+        lastPitch = CandleReader.pitch(candles)
+
+        // ---- result of the previous trade ----
+        val pt = pending
+        if (pt != null && now >= pt.checkAt) settle(pt, candles)
+        if (!running) return
+
         if (candles.isEmpty()) {
             streak = 0
             lastSide = 0
+            if (noCandlesSince == 0L) noCandlesSince = now
             say("No candles found. Show the chart (screen may be protected).")
+            if (canSwitch(now) && now - noCandlesSince > 20000L) doSwitch("no candles")
             return
         }
+        noCandlesSince = 0L
 
-        val d = Strategy.decide(candles)
+        val d = Strategy.decide(candles, modes[modeIdx])
+        lastQuality = d.quality
+        if (d.quality in 1 until POOR_Q) {
+            if (poorSince == 0L) poorSince = now
+        } else {
+            poorSince = 0L
+        }
+        if (d.side != 0) lastSetupAt = now
+        showInfo(si)
+
+        // ---- bad market? find a better one ----
+        if (canSwitch(now)) {
+            val po = si?.payout ?: 0
+            val why = when {
+                poorSince != 0L && now - poorSince >= POOR_FOR_MS -> "poor candles"
+                now - lastSetupAt >= NO_SETUP_MS -> "no setups for ${NO_SETUP_MS / 1000}s"
+                po in 1 until MIN_PAYOUT -> "payout ${po}%"
+                else -> null
+            }
+            if (why != null) {
+                doSwitch(why)
+                return
+            }
+        }
+
         if (d.side == 0) {
             streak = 0
             lastSide = 0
@@ -444,16 +721,12 @@ class OverlayService : Service() {
         }
 
         val name = if (d.side > 0) "BUY" else "SELL"
-        val now = System.currentTimeMillis() / 1000
-        val tf = tfSec.toLong()
-        val slot = now / tf
-        val into = now % tf
-        val lo = maxOf(2L, tf / 20)
-        val hi = maxOf(lo + 3, tf / 5)
-        if (into < lo || into > hi) {
+        val tfMs = tf * 1000L
+        val into = CandleClock.into(now)
+        if (into < 300L || into > entryEndMs(tf)) {
             streak = 0
             lastSide = 0
-            say("$name setup seen - waiting for next candle open. ${d.reason}")
+            say("$name setup seen - next candle in ${(tfMs - into) / 1000}s. ${d.reason}")
             return
         }
 
@@ -465,31 +738,39 @@ class OverlayService : Service() {
             say("$name confirming... ${d.reason}")
             return
         }
+        val slot = CandleClock.slot(now)
         if (slot == lastTradeSlot) return
-        if (now < cooldownUntil) {
+        if (now < cooldownUntil || pending != null) {
             say("Cooldown until trade ends...")
             return
         }
-        if (tradesDone >= MAX_TRADES) {
-            running = false
-            ui.post {
-                setCirclesTouchable(true)
-                statusTv.text = "Session limit ($MAX_TRADES trades) reached. Stopped."
-            }
+        val po = si?.payout ?: 0
+        if (po in 1 until MIN_PAYOUT) {
+            say("$name skipped: payout ${po}% is too low")
+            return
+        }
+        if (tradesDone >= maxTrades) {
+            stopRun("Session limit ($maxTrades trades) reached. W$wins L$losses")
             return
         }
 
         tradesDone++
         lastTradeSlot = slot
-        cooldownUntil = now + tradeSec + 2
+        val tsec = tradeSecs()
+        cooldownUntil = now + tsec * 1000L + 2000L
         streak = 0
         lastSide = 0
         val count = tradesDone
+        val checkAt = now + tsec * 1000L + 3000L
 
         if (demo) {
-            say("DEMO $name #$count (no tap) - ${d.reason}")
+            // signal only: price the entry from this same frame so the signal can be paper-scored
+            readScreen(f, fresh)
+            pending = Pending(d.side, priceOf(candles), -1.0, false, checkAt)
+            say("SIGNAL $name #$count (no tap) - ${d.reason}")
             return
         }
+        pending = Pending(d.side, Double.NaN, balance, true, checkAt)
         ui.post {
             val v = if (d.side > 0) buyView else sellView
             val loc = IntArray(2)

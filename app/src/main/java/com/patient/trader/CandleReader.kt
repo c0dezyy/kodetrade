@@ -140,4 +140,11 @@ object CandleReader {
         }
         return kept.subList(bestStart, bestStart + bestLen).toList()
     }
+
+    /** Typical distance in pixels between neighbouring candles. */
+    fun pitch(c: List<Candle>): Float {
+        if (c.size < 3) return 0f
+        val d = (1 until c.size).map { c[it].x - c[it - 1].x }.sorted()
+        return d[d.size / 2].toFloat()
+    }
 }

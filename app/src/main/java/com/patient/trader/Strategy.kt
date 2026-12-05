@@ -1,113 +1,359 @@
 package com.patient.trader
 
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 /** side: 1 = BUY, -1 = SELL, 0 = WAIT */
-data class Decision(val side: Int, val reason: String)
+data class Decision(
+    val side: Int,
+    val reason: String,
+    val quality: Int = 0,
+    val score: Float = 0f
+)
+
+/** Strictness preset. */
+class Params(val minScore: Float, val minVotes: Int, val minQuality: Int, val label: String)
+
+/** kind: 1 = trend following, -1 = reversal / mean reversion */
+class Vote(val side: Int, val w: Float, val name: String, val kind: Int)
+
+class Ctx(
+    val c: List<Candle>,
+    val atr: Float,
+    val closes: List<Float>,
+    val e9: List<Float>,
+    val e21: List<Float>,
+    val rsi: List<Float>,
+    val bb: Bands,
+    val macd: Macd,
+    val st: Stoch,
+    val adx: FloatArray,
+    val swingHigh: Float,
+    val swingLow: Float
+)
 
 object Strategy {
 
-    private fun ema(v: List<Float>, p: Int): List<Float> {
-        val k = 2f / (p + 1)
-        val out = ArrayList<Float>(v.size)
-        var e = v[0]
-        for (x in v) {
-            e = x * k + e * (1 - k)
-            out.add(e)
-        }
-        return out
-    }
+    private fun body(k: Candle) = abs(k.close - k.open)
 
-    private fun rsi(v: List<Float>, p: Int = 14): Float {
-        if (v.size <= p) return 50f
-        var gain = 0f
-        var loss = 0f
-        for (i in 1..p) {
-            val d = v[i] - v[i - 1]
-            if (d >= 0) gain += d else loss -= d
-        }
-        var ag = gain / p
-        var al = loss / p
-        for (i in p + 1 until v.size) {
-            val d = v[i] - v[i - 1]
-            val gg = if (d > 0) d else 0f
-            val ll = if (d < 0) -d else 0f
-            ag = (ag * (p - 1) + gg) / p
-            al = (al * (p - 1) + ll) / p
-        }
-        if (al == 0f) return 100f
-        return 100f - 100f / (1f + ag / al)
-    }
+    private val all: List<(Ctx) -> Vote?> = listOf(
+        { x -> pullback(x) },
+        { x -> emaCross(x) },
+        { x -> macdMomentum(x) },
+        { x -> rsiReversal(x) },
+        { x -> bollingerBounce(x) },
+        { x -> bollingerBreakout(x) },
+        { x -> stochCross(x) },
+        { x -> engulfing(x) },
+        { x -> pinBar(x) },
+        { x -> srRejection(x) },
+        { x -> donchianBreakout(x) },
+        { x -> heikinAshi(x) },
+        { x -> threeCandleMomentum(x) }
+    )
 
-    private fun median(v: List<Float>): Float {
-        val s = v.sorted()
-        return s[s.size / 2]
-    }
+    // ------------------------------------------------------------ strategies
 
-    fun decide(c: List<Candle>): Decision {
-        if (c.size < 26) return Decision(0, "Learning chart (${c.size}/26 candles)")
-
-        val closed = c.dropLast(1)          // last one is still forming
-        val forming = c.last()
-        val recent = closed.takeLast(20)
-        val ranges = recent.map { it.high - it.low }
-        val med = median(ranges)
-        if (med < 3f) return Decision(0, "Candles too small or flat to read")
-        val atr = ranges.takeLast(14).average().toFloat()
-
-        // ---- safety filters: stay out when the chart is unstable ----
-        if (closed.takeLast(3).any { it.high - it.low > 2.5f * med }) {
-            return Decision(0, "Spike candle - unsafe")
-        }
-        if (forming.high - forming.low > 2.2f * med) {
-            return Decision(0, "Fast move - unsafe")
-        }
-        val last8 = closed.takeLast(8)
-        var flips = 0
-        for (i in 1 until last8.size) if (last8[i].green != last8[i - 1].green) flips++
-        if (flips >= 6) return Decision(0, "Choppy market")
-
-        val wick = closed.takeLast(4).map {
-            val rg = it.high - it.low
-            if (rg <= 0f) 1f else (rg - abs(it.open - it.close)) / rg
-        }.average()
-        if (wick > 0.7) return Decision(0, "Indecision (long wicks)")
-
-        // ---- indicators ----
-        val n = closed.size
-        val closes = closed.map { it.close }
-        val e9 = ema(closes, 9)
-        val e21 = ema(closes, 21)
-        val slope = (e21[n - 1] - e21[n - 6]) / (5f * atr)
-        val r = rsi(closes)
-        val price = closes.last()
-        val lastC = closed[n - 1]
-        val prev2 = closed[n - 2]
-        val prev3 = closed[n - 3]
-        val body = abs(lastC.close - lastC.open)
-        val swingHigh = recent.maxOf { it.high }
-        val swingLow = recent.minOf { it.low }
-
-        // ---- BUY: uptrend, pullback finished, room to run ----
-        if (e9[n - 1] > e21[n - 1] && swingHigh - price > 0.8f * atr) {
+    /** Trend + finished pullback + room to run (the original strategy). */
+    private fun pullback(x: Ctx): Vote? {
+        val c = x.c
+        val n = c.size
+        val last = c[n - 1]
+        val p2 = c[n - 2]
+        val p3 = c[n - 3]
+        val price = last.close
+        val slope = (x.e21[n - 1] - x.e21[n - 6]) / (5f * x.atr)
+        val b = body(last)
+        val r = x.rsi[n - 1]
+        if (x.e9[n - 1] > x.e21[n - 1] && x.swingHigh - price > 0.8f * x.atr) {
             var s = 0
             if (slope > 0.06f) s++
             if (r in 42f..68f) s++
-            if (lastC.green && (!prev2.green || !prev3.green) && body >= 0.3f * atr) s++
-            if (price - e9[n - 1] < 1.2f * atr) s++
-            if (s >= 3) return Decision(1, "BUY setup $s/4, RSI ${r.toInt()}")
+            if (last.green && (!p2.green || !p3.green) && b >= 0.3f * x.atr) s++
+            if (price - x.e9[n - 1] < 1.2f * x.atr) s++
+            if (s >= 3) return Vote(1, 1.6f + 0.25f * (s - 3), "Pullback", 1)
         }
-
-        // ---- SELL: downtrend, bounce finished, room to fall ----
-        if (e9[n - 1] < e21[n - 1] && price - swingLow > 0.8f * atr) {
+        if (x.e9[n - 1] < x.e21[n - 1] && price - x.swingLow > 0.8f * x.atr) {
             var s = 0
             if (slope < -0.06f) s++
             if (r in 32f..58f) s++
-            if (!lastC.green && (prev2.green || prev3.green) && body >= 0.3f * atr) s++
-            if (e9[n - 1] - price < 1.2f * atr) s++
-            if (s >= 3) return Decision(-1, "SELL setup $s/4, RSI ${r.toInt()}")
+            if (!last.green && (p2.green || p3.green) && b >= 0.3f * x.atr) s++
+            if (x.e9[n - 1] - price < 1.2f * x.atr) s++
+            if (s >= 3) return Vote(-1, 1.6f + 0.25f * (s - 3), "Pullback", 1)
+        }
+        return null
+    }
+
+    private fun emaCross(x: Ctx): Vote? {
+        val c = x.c
+        val n = c.size
+        val last = c[n - 1]
+        val d1 = x.e9[n - 1] - x.e21[n - 1]
+        val d2 = x.e9[n - 2] - x.e21[n - 2]
+        val d3 = x.e9[n - 3] - x.e21[n - 3]
+        if (d1 > 0f && (d2 <= 0f || d3 <= 0f) && last.green) return Vote(1, 1.2f, "EMA cross", 1)
+        if (d1 < 0f && (d2 >= 0f || d3 >= 0f) && !last.green) return Vote(-1, 1.2f, "EMA cross", 1)
+        return null
+    }
+
+    private fun macdMomentum(x: Ctx): Vote? {
+        val n = x.c.size
+        val h = x.macd.hist
+        val h1 = h[n - 1]
+        val h2 = h[n - 2]
+        val h3 = h[n - 3]
+        val thr = 0.03f * x.atr
+        if (h1 > thr && h2 <= 0f) return Vote(1, 1.0f, "MACD cross", 1)
+        if (h1 < -thr && h2 >= 0f) return Vote(-1, 1.0f, "MACD cross", 1)
+        if (h1 > h2 && h2 > h3 && h1 > thr && x.macd.line[n - 1] > 0f) return Vote(1, 0.8f, "MACD mom", 1)
+        if (h1 < h2 && h2 < h3 && h1 < -thr && x.macd.line[n - 1] < 0f) return Vote(-1, 0.8f, "MACD mom", 1)
+        return null
+    }
+
+    private fun rsiReversal(x: Ctx): Vote? {
+        val n = x.c.size
+        val last = x.c[n - 1]
+        val r1 = x.rsi[n - 1]
+        val lowBefore = min(x.rsi[n - 2], x.rsi[n - 3])
+        val highBefore = max(x.rsi[n - 2], x.rsi[n - 3])
+        if (lowBefore <= 30f && r1 > 30f && last.green) return Vote(1, 1.5f, "RSI rev", -1)
+        if (highBefore >= 70f && r1 < 70f && !last.green) return Vote(-1, 1.5f, "RSI rev", -1)
+        return null
+    }
+
+    private fun bollingerBounce(x: Ctx): Vote? {
+        val c = x.c
+        val n = c.size
+        val last = c[n - 1]
+        val p2 = c[n - 2]
+        val b = body(last)
+        if ((p2.low <= x.bb.lo[n - 2] || last.low <= x.bb.lo[n - 1]) &&
+            last.green && last.close > x.bb.lo[n - 1] && b >= 0.25f * x.atr
+        ) return Vote(1, 1.5f, "BB bounce", -1)
+        if ((p2.high >= x.bb.up[n - 2] || last.high >= x.bb.up[n - 1]) &&
+            !last.green && last.close < x.bb.up[n - 1] && b >= 0.25f * x.atr
+        ) return Vote(-1, 1.5f, "BB bounce", -1)
+        return null
+    }
+
+    /** Volatility squeeze followed by a close outside the band. */
+    private fun bollingerBreakout(x: Ctx): Vote? {
+        val c = x.c
+        val n = c.size
+        if (n < 25) return null
+        val last = c[n - 1]
+        var minW = Float.MAX_VALUE
+        for (i in n - 21 until n - 1) minW = min(minW, x.bb.up[i] - x.bb.lo[i])
+        val prevW = x.bb.up[n - 2] - x.bb.lo[n - 2]
+        if (prevW > minW * 1.15f) return null
+        if (last.green && last.close > x.bb.up[n - 1]) return Vote(1, 1.3f, "BB squeeze", 1)
+        if (!last.green && last.close < x.bb.lo[n - 1]) return Vote(-1, 1.3f, "BB squeeze", 1)
+        return null
+    }
+
+    private fun stochCross(x: Ctx): Vote? {
+        val n = x.c.size
+        val k = x.st.k
+        val d = x.st.d
+        if (k[n - 1] > d[n - 1] && k[n - 2] <= d[n - 2] && k[n - 2] < 30f) return Vote(1, 1.2f, "Stoch", -1)
+        if (k[n - 1] < d[n - 1] && k[n - 2] >= d[n - 2] && k[n - 2] > 70f) return Vote(-1, 1.2f, "Stoch", -1)
+        return null
+    }
+
+    private fun engulfing(x: Ctx): Vote? {
+        val c = x.c
+        val n = c.size
+        val last = c[n - 1]
+        val p = c[n - 2]
+        val bl = body(last)
+        val bp = body(p)
+        if (bl < 0.5f * x.atr || bl < bp) return null
+        val reds = (n - 4 until n - 1).count { !c[it].green }
+        val greens = (n - 4 until n - 1).count { c[it].green }
+        if (last.green && !p.green && last.close >= p.open && last.open <= p.close && reds >= 2)
+            return Vote(1, 1.3f, "Engulfing", -1)
+        if (!last.green && p.green && last.close <= p.open && last.open >= p.close && greens >= 2)
+            return Vote(-1, 1.3f, "Engulfing", -1)
+        return null
+    }
+
+    private fun pinBar(x: Ctx): Vote? {
+        val last = x.c[x.c.size - 1]
+        val rg = last.high - last.low
+        if (rg < 0.8f * x.atr) return null
+        val bd = body(last)
+        val lower = min(last.open, last.close) - last.low
+        val upper = last.high - max(last.open, last.close)
+        if (lower >= 0.6f * rg && bd <= 0.3f * rg && last.low <= x.swingLow + 0.5f * x.atr)
+            return Vote(1, 1.4f, "Pin bar", -1)
+        if (upper >= 0.6f * rg && bd <= 0.3f * rg && last.high >= x.swingHigh - 0.5f * x.atr)
+            return Vote(-1, 1.4f, "Pin bar", -1)
+        return null
+    }
+
+    /** Rejection from a swing low / swing high that price has respected before. */
+    private fun srRejection(x: Ctx): Vote? {
+        val c = x.c
+        val n = c.size
+        val last = c[n - 1]
+        val start = max(2, n - 40)
+        var sup = 0
+        var res = 0
+        for (i in start..n - 3) {
+            val k = c[i]
+            if (k.low < c[i - 1].low && k.low < c[i - 2].low && k.low < c[i + 1].low && k.low < c[i + 2].low) {
+                if (abs(last.low - k.low) <= 0.4f * x.atr) sup++
+            }
+            if (k.high > c[i - 1].high && k.high > c[i - 2].high && k.high > c[i + 1].high && k.high > c[i + 2].high) {
+                if (abs(last.high - k.high) <= 0.4f * x.atr) res++
+            }
+        }
+        val rg = last.high - last.low
+        if (sup > 0 && last.green && body(last) >= 0.25f * x.atr && last.close > last.low + 0.5f * rg)
+            return Vote(1, min(1.8f, 1.2f + 0.3f * (sup - 1)), "Support", -1)
+        if (res > 0 && !last.green && body(last) >= 0.25f * x.atr && last.close < last.high - 0.5f * rg)
+            return Vote(-1, min(1.8f, 1.2f + 0.3f * (res - 1)), "Resistance", -1)
+        return null
+    }
+
+    private fun donchianBreakout(x: Ctx): Vote? {
+        val c = x.c
+        val n = c.size
+        if (n < 14) return null
+        val last = c[n - 1]
+        val prev = c.subList(n - 11, n - 1)
+        val hh = prev.maxOf { it.high }
+        val ll = prev.minOf { it.low }
+        if (x.adx[n - 1] < 18f || body(last) < 0.7f * x.atr) return null
+        if (last.green && last.close > hh) return Vote(1, 1.2f, "Breakout", 1)
+        if (!last.green && last.close < ll) return Vote(-1, 1.2f, "Breakout", 1)
+        return null
+    }
+
+    private fun heikinAshi(x: Ctx): Vote? {
+        val c = x.c
+        val n = c.size
+        val s = n - 12
+        var hoPrev = (c[s].open + c[s].close) / 2f
+        var hcPrev = (c[s].open + c[s].high + c[s].low + c[s].close) / 4f
+        val ho = ArrayList<Float>()
+        val hc = ArrayList<Float>()
+        val hh = ArrayList<Float>()
+        val hl = ArrayList<Float>()
+        for (i in s + 1 until n) {
+            val k = c[i]
+            val close = (k.open + k.high + k.low + k.close) / 4f
+            val open = (hoPrev + hcPrev) / 2f
+            ho.add(open)
+            hc.add(close)
+            hh.add(max(k.high, max(open, close)))
+            hl.add(min(k.low, min(open, close)))
+            hoPrev = open
+            hcPrev = close
+        }
+        val m = ho.size
+        val r = x.rsi[n - 1]
+        var bull = true
+        var bear = true
+        for (i in m - 3 until m) {
+            if (hc[i] <= ho[i]) bull = false
+            if (hc[i] >= ho[i]) bear = false
+        }
+        val noLower = (m - 2 until m).all { ho[it] - hl[it] <= 0.12f * x.atr }
+        val noUpper = (m - 2 until m).all { hh[it] - ho[it] <= 0.12f * x.atr }
+        if (bull && noLower && r in 40f..72f) return Vote(1, 1.0f, "Heikin-Ashi", 1)
+        if (bear && noUpper && r in 28f..60f) return Vote(-1, 1.0f, "Heikin-Ashi", 1)
+        return null
+    }
+
+    private fun threeCandleMomentum(x: Ctx): Vote? {
+        val c = x.c
+        val n = c.size
+        val a = c[n - 3]
+        val b = c[n - 2]
+        val d = c[n - 1]
+        val minB = minOf(body(a), body(b), body(d))
+        if (minB < 0.4f * x.atr || body(d) > 2.2f * x.atr) return null
+        if (a.green && b.green && d.green && b.close > a.close && d.close > b.close && x.rsi[n - 1] < 74f)
+            return Vote(1, 0.9f, "3-candle", 1)
+        if (!a.green && !b.green && !d.green && b.close < a.close && d.close < b.close && x.rsi[n - 1] > 26f)
+            return Vote(-1, 0.9f, "3-candle", 1)
+        return null
+    }
+
+    // ------------------------------------------------------------ decision
+
+    fun decide(candles: List<Candle>, p: Params): Decision {
+        if (candles.size < 30) return Decision(0, "Learning chart (${candles.size}/30 candles)")
+
+        val q = MarketQuality.assess(candles)
+        if (q.block) return Decision(0, q.reason, q.score)
+        if (q.score < p.minQuality) return Decision(0, "Market quality low (${q.score})", q.score)
+
+        val c = candles.dropLast(1)   // last one is still forming
+        val n = c.size
+        val atr = Ind.atr(c, 14)
+        if (atr < 1f) return Decision(0, "Candles too flat", q.score)
+
+        val closes = c.map { it.close }
+        val recent = c.takeLast(20)
+        val x = Ctx(
+            c, atr, closes,
+            Ind.ema(closes, 9), Ind.ema(closes, 21), Ind.rsi(closes, 14),
+            Ind.bollinger(closes, 20, 2f), Ind.macd(closes), Ind.stoch(c, 14), Ind.adx(c, 14),
+            recent.maxOf { it.high }, recent.minOf { it.low }
+        )
+
+        val adxNow = x.adx[n - 1]
+        val er = Ind.er(closes, 14)
+        val regime = if (adxNow >= 22f && er >= 0.28f) 1 else if (adxNow < 17f || er < 0.18f) -1 else 0
+        val regimeTag = if (regime == 1) "TREND" else if (regime == -1) "RANGE" else "MIX"
+
+        var buy = 0f
+        var sell = 0f
+        val bNames = ArrayList<String>()
+        val sNames = ArrayList<String>()
+        for (f in all) {
+            val v = f(x) ?: continue
+            val m = if (v.kind == 1) {
+                if (regime == 1) 1.25f else if (regime == -1) 0.55f else 1f
+            } else {
+                if (regime == 1) 0.6f else if (regime == -1) 1.25f else 1f
+            }
+            val w = v.w * m
+            if (v.side > 0) {
+                buy += w
+                bNames.add(v.name)
+            } else {
+                sell += w
+                sNames.add(v.name)
+            }
         }
 
-        return Decision(0, "No clean setup (RSI ${r.toInt()})")
+        val side = if (buy > sell) 1 else if (sell > buy) -1 else 0
+        if (side == 0) return Decision(0, "No clean setup ($regimeTag, Q${q.score})", q.score)
+
+        val win = max(buy, sell)
+        val lose = min(buy, sell)
+        val names = if (side > 0) bNames else sNames
+        if (lose > 0.35f * win) return Decision(0, "Signals conflict ($regimeTag, Q${q.score})", q.score)
+        if (win < p.minScore || names.size < p.minVotes) {
+            return Decision(0, "Weak setup ${"%.1f".format(win)}/${p.minScore} ${names.joinToString("+")} (Q${q.score})", q.score)
+        }
+        val r = x.rsi[n - 1]
+        if (side > 0 && r > 80f) return Decision(0, "BUY blocked: RSI ${r.toInt()} exhausted", q.score)
+        if (side < 0 && r < 20f) return Decision(0, "SELL blocked: RSI ${r.toInt()} exhausted", q.score)
+        if (adxNow >= 32f) {
+            val dir = if (x.e9[n - 1] > x.e21[n - 1]) 1 else -1
+            if (side != dir) return Decision(0, "Counter-trend in strong trend", q.score)
+        }
+
+        val tag = if (side > 0) "BUY" else "SELL"
+        return Decision(
+            side,
+            "$tag ${"%.1f".format(win)} ${names.joinToString("+")} | $regimeTag Q${q.score}",
+            q.score, win
+        )
     }
 }
