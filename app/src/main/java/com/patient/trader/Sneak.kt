@@ -37,6 +37,13 @@ object Sneak {
         return last.second - old.second
     }
 
+    /** How fast the price is moving right now (absolute change over ~windowMs), null without live data. */
+    @Synchronized
+    fun speed(now: Long, windowMs: Long): Float? {
+        val v = vel(now, windowMs) ?: return null
+        return abs(v)
+    }
+
     private fun body(k: Candle) = abs(k.close - k.open)
 
     /** Wick on the side AGAINST the direction, as a share of the candle range (0 = clean). */

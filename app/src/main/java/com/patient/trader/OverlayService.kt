@@ -44,10 +44,12 @@ class OverlayService : Service() {
         private const val NO_SETUP_MS = 60000L
         private const val NO_CANDLES_MS = 20000L
         private const val RISKY_FOR_MS = 5000L
-        private const val BAD_MARKET_MS = 600000L
+        private const val BAD_MARKET_MS = 240000L          // a rejected market may be looked at again after 4 min
         private const val MAX_SWITCHES = 14
         private const val CHOP_FOR_MS = 5000L
-        private const val EVAL_MS = 15000L
+        private const val EVAL_MS = 30000L
+        private const val OBSERVE_MS = 10000L        // watch a market this long before the first trade
+        private const val SHORT_FOR_MS = 4000L       // many short candles for this long = change market
         private const val ZOOM_MIN = 28          // fewer candles than this = zoom out
         private const val ZOOM_MAX = 80          // more candles than this = zoom in
         private const val ZOOM_TARGET = 45f
@@ -189,6 +191,17 @@ class OverlayService : Service() {
     @Volatile private var msGoodSince = 0L
     @Volatile private var msBadSince = 0L
     @Volatile private var riskySince = 0L
+    @Volatile private var shortSince = 0L
+    @Volatile private var observeUntil = 0L
+    @Volatile private var lastScanAt = 0L
+    @Volatile private var scanN = 0
+    @Volatile private var scanGood = 0
+    @Volatile private var scanShortSum = 0f
+    @Volatile private var scanSpeedSum = 0f
+    @Volatile private var scanSpeedN = 0
+    @Volatile private var msDir = 1                  // market list scroll direction: 1 forward, -1 back
+    @Volatile private var msFlips = 0
+    private val mktScore = HashMap<String, Int>()     // last observed score per market
     private val badMarkets = HashMap<String, Long>()
     private val triedNow = HashSet<String>()
 
@@ -628,8 +641,11 @@ class OverlayService : Service() {
             zoomPauseUntil = 0L
             zoomSettleUntil = 0L
             Gut.reset()
+            Sneak.reset()
             CopyFeed.clear()
             lastSetupAt = System.currentTimeMillis()
+            observeUntil = System.currentTimeMillis() + OBSERVE_MS   // watch the market first, then trade
+            shortSince = 0L
             CandleClock.reset(0)
             running = true
             setCirclesTouchable(false)
@@ -1027,6 +1043,8 @@ class OverlayService : Service() {
         msCycles = 0
         msRetap = 0
         msListSig = ""
+        msDir = 1
+        msFlips = 0
         msNew = null
         streak = 0
         lastSide = 0
@@ -1087,18 +1105,33 @@ class OverlayService : Service() {
                 if (ok.isEmpty()) {
                     val sig = rows.joinToString("|") { it.name }
                     if (msScrolls >= 8 || (msScrolls > 0 && sig == msListSig)) {
-                        marketFail("no good market found in the list")
-                        return
+                        // end of the list: turn around; after a full sweep forget the rejects and scan again
+                        msDir = -msDir
+                        msScrolls = 0
+                        msListSig = ""
+                        msFlips++
+                        if (msFlips >= 3) {
+                            msFlips = 0
+                            badMarkets.clear()
+                            triedNow.clear()
+                            msCycles++
+                            msAt = now + 4000L
+                            say("No good market yet - starting the scan cycle again (#$msCycles)...")
+                            return
+                        }
                     }
                     msListSig = sig
                     msScrolls++
                     val x = f.w / 2f
-                    TapService.swipe(x, rows.last().cy.toFloat(), x, rows.first().cy.toFloat(), 500L)
+                    if (msDir > 0) TapService.swipe(x, rows.last().cy.toFloat(), x, rows.first().cy.toFloat(), 500L)
+                    else TapService.swipe(x, rows.first().cy.toFloat(), x, rows.last().cy.toFloat(), 500L)
                     msAt = now + 1000L
                     say("Scrolling the market list ($msScrolls)...")
                     return
                 }
-                val pick = ok.sortedByDescending { it.payout }.first()
+                // payout first; among similar payouts prefer markets that looked lively last time
+                val pick = ok.sortedByDescending { it.payout + (mktScore[it.name] ?: 50) / 5.0 }.first()
+                msFlips = 0
                 triedNow.add(pick.name)
                 msNew = pick.name
                 msPickX = pick.cx
@@ -1114,11 +1147,19 @@ class OverlayService : Service() {
                 info = null
                 CandleClock.reset(0)
                 Gut.reset()
+                Sneak.reset()
                 CopyFeed.clear()
                 poorSince = 0L
                 riskySince = 0L
                 noCandlesSince = 0L
+                shortSince = 0L
                 lastOcrAt = 0L
+                scanN = 0
+                scanGood = 0
+                scanShortSum = 0f
+                scanSpeedSum = 0f
+                scanSpeedN = 0
+                lastScanAt = 0L
                 msEvalStart = now
                 msGoodSince = 0L
                 msBadSince = 0L
@@ -1133,15 +1174,12 @@ class OverlayService : Service() {
         if (nm != null) badMarkets[nm] = now + BAD_MARKET_MS
         msSwitches++
         if (msSwitches >= MAX_SWITCHES) {
-            // keep hunting: forget the rejects once, and only give up after 3 full rounds
+            // keep hunting forever: forget the rejects and run the whole cycle again, markets keep moving
             msCycles++
-            if (msCycles >= 3) {
-                marketFail("tried ${msCycles * MAX_SWITCHES} markets and none looked safe")
-                return
-            }
             badMarkets.clear()
             triedNow.clear()
             msSwitches = 0
+            say("Scan cycle #$msCycles done - nothing good yet, scanning again...")
         }
         ms = 1
         msTries = 0
@@ -1150,7 +1188,7 @@ class OverlayService : Service() {
         msListSig = ""
         msAt = now
         msOldPair = nm
-        say("${nm ?: "Market"} rejected (poor / risky) - trying the next one...")
+        say("${nm ?: "Market"} rejected - trying the next one...")
     }
 
     /** Watches the new market for a few seconds: keep it only if the candles are clean and safe. */
@@ -1185,26 +1223,49 @@ class OverlayService : Service() {
         }
         val po = si.payout
         val candles = readCandles(f, si)
+        var scanReject: String? = null
         if (candles.size >= MIN_CANDLES) {
             val q = MarketQuality.assess(candles)
             lastQuality = q.score
+            Sneak.observe(now, candles.last().close)
             val chopNew = Sneak.choppy(candles)
-            val good = !q.block && q.score >= modes[modeIdx].minQuality + 6 && chopNew == null
+            val sc = MarketScan.look(candles, now)
+            val good = !q.block && q.score >= modes[modeIdx].minQuality + 6 && chopNew == null && sc.reason == null
+            if (now - lastScanAt >= 400L) {            // one sample every ~0.4 s
+                lastScanAt = now
+                scanN++
+                if (good) scanGood++
+                scanShortSum += sc.shortShare
+                if (sc.speed >= 0f) {
+                    scanSpeedSum += sc.speed
+                    scanSpeedN++
+                }
+            }
             if (good) {
                 if (msGoodSince == 0L) msGoodSince = now
                 msBadSince = 0L
             } else {
                 msGoodSince = 0L
                 if (msBadSince == 0L) msBadSince = now
+                scanReject = sc.reason ?: chopNew ?: q.reason
             }
-            if (msGoodSince != 0L && now - msGoodSince >= 3000L && !(po in 1 until MIN_PAYOUT)) {
+            val watched = now - msEvalStart
+            val goodShare = if (scanN > 0) scanGood / scanN.toFloat() else 0f
+            val avgShort = if (scanN > 0) scanShortSum / scanN else 1f
+            // decide only after watching the candles and the speed for OBSERVE_MS, never at first sight
+            if (watched >= OBSERVE_MS && scanN >= 8 && msGoodSince != 0L && now - msGoodSince >= 3000L &&
+                goodShare >= 0.7f && avgShort < 0.5f && !(po in 1 until MIN_PAYOUT)
+            ) {
+                val nm = si.pair ?: msNew ?: "?"
+                mktScore[nm] = (goodShare * 100f).toInt()
                 ms = 0
                 msSwitches = 0
                 mktW = 0
                 mktL = 0
                 choppySince = 0L
+                shortSince = 0L
+                observeUntil = 0L
                 switchAfterLoss = false
-                val nm = si.pair ?: msNew ?: "?"
                 lastAct = "MKT $nm"
                 lastSetupAt = now
                 poorSince = 0L
@@ -1213,16 +1274,30 @@ class OverlayService : Service() {
                 streak = 0
                 lastSide = 0
                 cooldownUntil = 0L
-                say("Market changed to $nm (Q${q.score}). Trading resumes.")
+                val spd = if (scanSpeedN > 0) String.format("%.2f", scanSpeedSum / scanSpeedN) else "?"
+                say("Market changed to $nm (Q${q.score}, ${(goodShare * 100).toInt()}% clean, speed $spd ATR/3s). Trading resumes.")
+                return
+            }
+            if (watched >= OBSERVE_MS && scanN >= 8 && goodShare < 0.7f) {
+                val nm = si.pair ?: msNew
+                if (nm != null) mktScore[nm] = (goodShare * 100f).toInt()
+                scanReject = scanReject ?: "only ${(goodShare * 100).toInt()}% clean while watching"
+                rejectNew(si.pair, now)
                 return
             }
         }
-        val bad = (msBadSince != 0L && now - msBadSince >= 3000L) ||
+        val bad = (msBadSince != 0L && now - msBadSince >= 4000L) ||
             now - msEvalStart > EVAL_MS || (po in 1 until MIN_PAYOUT)
-        if (bad) rejectNew(si.pair, now)
-        else say("Checking ${si.pair ?: msNew ?: "new market"} (Q${lastQuality})...")
+        if (bad) {
+            if (scanReject != null) say("${si.pair ?: msNew ?: "Market"}: $scanReject")
+            val nm = si.pair ?: msNew
+            if (nm != null) mktScore[nm] = 0
+            rejectNew(si.pair, now)
+        } else {
+            val left = ((OBSERVE_MS - (now - msEvalStart)).coerceAtLeast(0L)) / 1000
+            say("Observing ${si.pair ?: msNew ?: "new market"} (Q${lastQuality}) - candles + speed, ${left}s...")
+        }
     }
-
 
     // ---------------------------------------------------------------- trade time (TIME circle)
 
@@ -1652,9 +1727,18 @@ class OverlayService : Service() {
         } else {
             choppySince = 0L
         }
+        // ---- many short candles / market too slow? no entries, and leave quickly ----
+        val scan = MarketScan.look(candles, now)
+        if (scan.reason != null) {
+            if (shortSince == 0L) shortSince = now
+        } else {
+            shortSince = 0L
+        }
         // ---- sneak in when candles run consistently one way; ultra-fast for 3 s style trades ----
         val q0 = d.quality
-        if (tradeSetting in 1..5) {
+        if (scan.reason != null) {
+            d = Decision(0, "WAIT ${scan.reason}", q0)
+        } else if (tradeSetting in 1..5) {
             val u = Sneak.ultra(candles, prm, bump, now, lossStreak, q0)
             d = u ?: Decision(0, "FAST ${tradeSetting}s: waiting for a clean push (${chop ?: d.reason})", q0)
         } else if (d.side == 0) {
@@ -1680,6 +1764,8 @@ class OverlayService : Service() {
         if (pending == null && now >= cooldownUntil) {
             val po = si?.payout ?: 0
             val why = when {
+                shortSince != 0L && now - shortSince >= (if (mktL > 0) SHORT_FOR_MS / 2 else SHORT_FOR_MS) ->
+                    scan.reason ?: "many short candles"
                 choppySince != 0L && now - choppySince >= (if (mktL > 0) CHOP_FOR_MS / 2 else CHOP_FOR_MS) ->
                     "market going back and forth ($chop)"
                 riskySince != 0L && now - riskySince >= RISKY_FOR_MS -> "market is very risky (spikes / flat / chop)"
@@ -1692,6 +1778,14 @@ class OverlayService : Service() {
                 changeMarket(why)
                 return
             }
+        }
+
+        // ---- never decide at first sight of a market: watch the candles and the speed first ----
+        if (now < observeUntil) {
+            streak = 0
+            lastSide = 0
+            say("Analyzing market first (candles + speed), ${(observeUntil - now) / 1000}s... ${d.reason}")
+            return
         }
 
         if (d.side == 0) {

@@ -67,3 +67,10 @@ download `PatientTrader-debug-apk` from the run's Artifacts.
 - **It keeps hunting.** New markets must also pass the chop check; 3 s of clean candles is enough to accept. After 14 rejected markets it forgets the rejects and goes around again (stops only after 3 rounds).
 - **Sneak entry (new):** when the last 3 closed candles run one way with real bodies and clean wicks, trend (EMA, efficiency ratio, higher timeframe) agrees, RSI/stretch are not exhausted, and the forming candle plus the price speed of the last 1.5 s agree, it enters at once. Trade time for it = 0.75 candle.
 - **Trade sec 1-5 (e.g. 3) = ULTRA FAST mode.** Loop every 50 ms. Decides only from the live push: price speed over ~1 s must be strong enough (stricter after losses) but not a spike, must not be stalling in the last 0.35 s, the forming candle must agree, no big opposite candle just before, at least 2 of the last 3 candles leaning the same way, not exhausted, market not choppy. Confirms in 150 ms and trades up to 250 ms into a candle. TIME circle sets S3.
+
+## v3.6 - market awareness
+- Never trades at first sight of a market: after START or a market change it watches candles + price speed for ~10 s.
+- New scan (MarketScan.kt): detects many short candles and slow/dead markets; no entries and the market is changed after ~4 s (2 s after a loss).
+- Market hunting never gives up: it scrolls the list both ways, rejects bad markets, and restarts the whole scan cycle (rejected markets are retried after 4 min).
+- A new market is accepted only if >=70% of the observed samples were clean and short candles stayed under 50%.
+- Candle reader: splits touching candles and retries with looser colours when few candles are found.

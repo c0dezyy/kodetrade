@@ -15,10 +15,16 @@ data class Candle(
 
 object CandleReader {
 
-    private fun cls(b: ByteArray, i: Int): Int {
+    private fun cls(b: ByteArray, i: Int, loose: Boolean = false): Int {
         val r = b[i].toInt() and 0xFF
         val g = b[i + 1].toInt() and 0xFF
         val bl = b[i + 2].toInt() and 0xFF
+        if (loose) {
+            // dim / anti-aliased candles (thin wicks, small zoom): accept weaker colours
+            if (g > 85 && g > r + 25 && g > bl + 12) return 1
+            if (r > 105 && r > g + 38 && r > bl + 28) return -1
+            return 0
+        }
         if (g > 110 && g > r + 40 && g > bl + 25) return 1
         if (r > 130 && r > g + 60 && r > bl + 50) return -1
         return 0
@@ -39,6 +45,18 @@ object CandleReader {
         left: Int, top: Int, right: Int, bottom: Int,
         masks: List<Rect>
     ): List<Candle> {
+        val strict = readPass(b, stride, left, top, right, bottom, masks, false)
+        if (strict.size >= 20) return strict
+        // too few candles found: look again with weaker colour limits and keep the better read
+        val loose = readPass(b, stride, left, top, right, bottom, masks, true)
+        return if (loose.size > strict.size) loose else strict
+    }
+
+    private fun readPass(
+        b: ByteArray, stride: Int,
+        left: Int, top: Int, right: Int, bottom: Int,
+        masks: List<Rect>, loose: Boolean
+    ): List<Candle> {
         val n = right - left
         if (n < 20 || bottom - top < 20) return emptyList()
         val g = IntArray(n)
@@ -50,7 +68,7 @@ object CandleReader {
             val base = y * stride
             for (k in 0 until n) {
                 val x = left + k
-                val t = cls(b, base + x * 4)
+                val t = cls(b, base + x * 4, loose)
                 if (t == 0 || masked(masks, x, y)) continue
                 if (t == 1) g[k]++ else r[k]++
                 if (y < mn[k]) mn[k] = y
@@ -63,16 +81,44 @@ object CandleReader {
             if (tot < 2) 0 else if (g[k] >= r[k]) 1 else -1
         }
 
-        val raw = ArrayList<Candle>()
-        var k = 0
-        while (k < n) {
-            val t = ty[k]
-            if (t == 0) {
-                k++
-                continue
+        // collect same-colour runs of columns
+        val runs = ArrayList<IntArray>()          // [start, end, type]
+        run {
+            var q = 0
+            while (q < n) {
+                val t = ty[q]
+                if (t == 0) {
+                    q++
+                    continue
+                }
+                var e = q
+                while (e + 1 < n && ty[e + 1] == t) e++
+                runs.add(intArrayOf(q, e, t))
+                q = e + 1
             }
-            var e = k
-            while (e + 1 < n && ty[e + 1] == t) e++
+        }
+        // candles that touch (zoomed in, no gap) come out as one wide run: cut it into single candles
+        val single = if (runs.size >= 3)
+            medI(runs.map { it[1] - it[0] + 1 }.filter { it <= n * 0.06 }.ifEmpty { listOf(1) })
+        else 1
+        val cut = ArrayList<IntArray>()
+        for (r0 in runs) {
+            val w0 = r0[1] - r0[0] + 1
+            val parts = Math.round(w0 / single.toFloat())
+            if (single >= 3 && parts >= 2 && parts <= 8 && w0 <= single * parts * 1.25f) {
+                for (pi in 0 until parts) {
+                    val s0 = r0[0] + (w0 * pi) / parts
+                    val e0 = r0[0] + (w0 * (pi + 1)) / parts - 1
+                    if (e0 >= s0) cut.add(intArrayOf(s0, e0, r0[2]))
+                }
+            } else cut.add(r0)
+        }
+
+        val raw = ArrayList<Candle>()
+        for (run0 in cut) {
+            val k = run0[0]
+            val e = run0[1]
+            val t = run0[2]
             val width = e - k + 1
             var lo = Int.MAX_VALUE
             var hi = -1
@@ -92,7 +138,7 @@ object CandleReader {
                         var c = 0
                         for (j in k..e) {
                             val x = left + j
-                            if (cls(b, y * stride + x * 4) == t && !masked(masks, x, y)) c++
+                            if (cls(b, y * stride + x * 4, loose) == t && !masked(masks, x, y)) c++
                         }
                         if (c >= thr) {
                             if (bt < 0) bt = y
@@ -117,7 +163,6 @@ object CandleReader {
                     )
                 )
             }
-            k = e + 1
         }
 
         if (raw.size < 5) return raw
