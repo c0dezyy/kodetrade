@@ -37,3 +37,10 @@ download `PatientTrader-debug-apk` from the run's Artifacts.
 3. Drag BUY circle onto Buy, SELL circle onto Sell.
 4. Press START in DEMO first and watch the W/L tally. Only then consider LIVE.
 5. LIVE will not start unless the accessibility service is ON.
+
+## v3 additions
+- **MKT circle (blue):** drag it onto the market button at the top (put it on the flag side so the market name stays readable). With **AUTO MKT: ON** the bot opens the market list, reads every row + payout by OCR, scrolls down the list when nothing suitable is visible, picks the best-paying market it has not rejected, then watches the new chart for a few seconds. Poor/risky charts are rejected (and remembered for 10 minutes) and the next market is tried. After 6 rejected markets it stops and tells you. With AUTO MKT OFF it behaves as before (stop + CHANGE MARKET).
+- **Very risky market = change market:** spikes, flat candles or heavy chop for 8 s, poor candles, no setups, low payout or no candles all trigger a switch.
+- **Gut always on, faster:** scan every 0.25 s, new "Gut push" instinct (fast one-way move, e.g. price dropping fast, with room to run). Instinct entries get pickier after losses and for long trade times (60 s+ needs higher-timeframe agreement); entries only happen while enough of the candle is left for the trade time.
+- **COPY (optional, off by default):** polls a feed URL you paste in `Copy feed URL` (JSON, see `CopyFeed.kt`), accepts only providers with a verified win rate >= 72% and >= 150 trades, and still runs every signal through the live-chart, quality, payout and candle-discipline checks. No provider is bundled: you must supply a feed you trust.
+- **Compact view:** HIDE (or tap the title line) leaves only the title line and the report log; the small red square stops the bot. Tap the title again to bring the menu back. BUY/SELL circles shrink while hidden.

@@ -4,20 +4,19 @@ import kotlin.math.abs
 import kotlin.math.max
 
 /**
- * "Human gut" layer. A trader does not wait for a candle to close: he watches the candle that
- * is forming right now, feels whether it is being pushed or rejected, and acts, but he also has
- * rules he never breaks. This object does the same:
+ * "Human gut" layer, always on. A trader does not wait for a candle to close: he watches the
+ * candle that is forming right now, feels whether it is being pushed or rejected, and acts, but
+ * he also has rules he never breaks. This object does the same:
  *
- *  1. LIVE CONFIRM  - a normal closed-candle setup is no longer parked until the next candle.
- *                     It is checked against the forming candle and fires immediately if the live
- *                     candle agrees (not reversing, not rejecting, not already run too far).
- *  2. INSTINCT      - with no classic setup it can still act on what the forming candle shows:
- *                     a strong breakout in the trend direction, or a stop-hunt rejection at an
- *                     extreme (price pokes past a level and snaps back).
+ *  1. LIVE CONFIRM - a closed-candle setup is checked against the forming candle and fires at once
+ *                    if the live candle agrees (not reversing, not rejecting, not already run far).
+ *  2. INSTINCT     - with no classic setup it still acts on what the forming candle shows:
+ *                    a live breakout with the trend, a fast push (momentum plunge / surge), or a
+ *                    stop-hunt rejection at an extreme.
  *
- * Safety is built in: market-quality gate, trend/HTF alignment, exhaustion checks, a real
- * conviction score that must beat the mode threshold (raised after losses), and the price
- * velocity of the last seconds must agree with the trade.
+ * Safety: market-quality gate, trend / higher-timeframe alignment, exhaustion checks, a conviction
+ * score that must beat the mode threshold (raised after losses and for longer trade times), and the
+ * price velocity of the last seconds must agree with the trade.
  */
 object Gut {
     private val hist = ArrayList<Pair<Long, Float>>()
@@ -31,7 +30,7 @@ object Gut {
             histSlot = slot
         }
         hist.add(Pair(ts, price))
-        while (hist.size > 40) hist.removeAt(0)
+        while (hist.size > 60) hist.removeAt(0)
     }
 
     @Synchronized
@@ -52,13 +51,43 @@ object Gut {
 
     private fun clamp01(v: Float) = v.coerceIn(0f, 1f)
 
+    /** Why the live candle does NOT support this side, or null if it does. */
+    private fun liveBadOf(f: Candle, atr: Float, side: Int, vel: Float?): String? {
+        val rg = f.high - f.low
+        val upper = f.high - max(f.open, f.close)
+        val lower = minOf(f.open, f.close) - f.low
+        val mv = (f.close - f.open) * side / atr
+        if (mv < -0.15f) return "live candle moving against"
+        if (mv > 1.7f) return "already ran, not chasing"
+        if (vel != null && vel * side / atr < -0.2f) return "price turning against"
+        val against = if (side > 0) upper else lower
+        if (rg > 0.6f * atr && against > 0.5f * rg) return "live candle rejecting"
+        return null
+    }
+
+    /** Checks an outside signal (copy trading) against the live chart with the same safety rules. */
+    fun confirm(candles: List<Candle>, side: Int, reason: String, names: List<String>, p: Params, now: Long): Decision {
+        if (candles.size < 30) return Decision(0, "Copy: learning chart")
+        val q = MarketQuality.assess(candles)
+        if (q.block || q.score < p.minQuality) return Decision(0, "Copy skipped: ${q.reason}", q.score)
+        val c = candles.dropLast(1)
+        val atr = Ind.atr(c, 14)
+        if (atr < 1f) return Decision(0, "Copy skipped: candles flat", q.score)
+        val bad = liveBadOf(candles.last(), atr, side, velocity(now, 2000L))
+        if (bad != null) return Decision(0, "Copy waiting: $bad", q.score)
+        val htf = Strategy.htfTrend(c.map { it.close })
+        if (p.htfStrict && htf == -side) return Decision(0, "Copy skipped: against higher trend", q.score)
+        return Decision(side, reason, q.score, 1f, names, false, true)
+    }
+
     fun feel(
         candles: List<Candle>,
         base: Decision,
         p: Params,
         bump: Float,
         now: Long,
-        instinctOk: Boolean
+        lossStreak: Int,
+        tsec: Int
     ): Decision {
         if (candles.size < 30) return base
         val q = MarketQuality.assess(candles)
@@ -83,18 +112,9 @@ object Gut {
         val fMove = f.close - f.open
         val upper = f.high - max(f.open, f.close)
         val lower = minOf(f.open, f.close) - f.low
-        val vel = velocity(now, 3000L)
+        val vel = velocity(now, 2000L)
 
-        /** Returns why the live candle does NOT support this side, or null if it does. */
-        fun liveBad(side: Int): String? {
-            val mv = fMove * side / atr
-            if (mv < -0.15f) return "live candle moving against"
-            if (mv > 1.7f) return "already ran, not chasing"
-            if (vel != null && vel * side / atr < -0.2f) return "price turning against"
-            val against = if (side > 0) upper else lower
-            if (rg > 0.6f * atr && against > 0.5f * rg) return "live candle rejecting"
-            return null
-        }
+        fun liveBad(side: Int): String? = liveBadOf(f, atr, side, vel)
 
         // ---- 1. live confirmation of a classic / ride setup ----
         if (base.side != 0) {
@@ -104,11 +124,11 @@ object Gut {
         }
 
         // ---- 2. instinct (no classic setup) ----
-        if (!instinctOk) return base
         val br = base.reason
         if (br.contains("conflict") || br.contains("blocked") || br.contains("Counter-trend") || br.contains("Against")) return base
 
-        val need = p.gutMin + 0.1f * bump
+        // trade time decides how picky the gut is: long trades need more proof, very short ones need momentum
+        val need = p.gutMin + 0.1f * bump + 0.04f * lossStreak + (if (tsec >= 60) 0.05f else 0f)
         val prev10 = c.takeLast(10)
         val hh10 = prev10.maxOf { it.high }
         val ll10 = prev10.minOf { it.low }
@@ -123,10 +143,21 @@ object Gut {
         var bestName = ""
         var conflict = false
 
+        fun offer(side: Int, conv: Float, name: String) {
+            if (conv < need) return
+            if (bestSide != 0 && bestSide != side) conflict = true
+            if (conv > bestConv) {
+                bestSide = side
+                bestConv = conv
+                bestName = name
+            }
+        }
+
         for (side in intArrayOf(1, -1)) {
             if (side > 0 && rsi > 78f) continue
             if (side < 0 && rsi < 22f) continue
             if (liveBad(side) != null) continue
+            if (tsec >= 60 && htf != side) continue
             val vs = v * side / atr
             if (vs < 0.05f) continue
             val mv = fMove * side / atr
@@ -142,10 +173,20 @@ object Gut {
                     0.20f * clamp01((bodyShare - 0.5f) / 0.4f) +
                     0.20f * htfAgree +
                     0.15f * clamp01(vs / 0.3f)
-                if (conv > bestConv) {
-                    if (bestSide != 0 && bestSide != side && conv >= need && bestConv >= need) conflict = true
-                    bestSide = side; bestConv = conv; bestName = "Gut break"
-                }
+                offer(side, conv, "Gut break")
+            }
+
+            // fast push: strong one-way move right now (e.g. price dropping fast), still with room to run
+            val room = if (side > 0) hh10 - f.close else f.close - ll10
+            if (tsec < 60 && mv in 0.6f..1.5f && bodyShare >= 0.7f && vs >= 0.15f &&
+                adx >= 22f && er >= 0.3f && trendDir == side && htf != -side && room >= 0.8f * atr
+            ) {
+                val conv = 0.25f * clamp01((mv - 0.5f) / 0.8f) +
+                    0.20f * clamp01((adx - 20f) / 15f) +
+                    0.20f * clamp01((bodyShare - 0.6f) / 0.3f) +
+                    0.15f * htfAgree +
+                    0.20f * clamp01(vs / 0.4f) - 0.03f
+                offer(side, conv, "Gut push")
             }
 
             // live stop-hunt rejection (poke past a level, snap back)
@@ -161,14 +202,11 @@ object Gut {
                     0.20f * (if (htf == side) 1f else 0.6f) +
                     0.15f * clamp01(vs / 0.3f) +
                     0.10f * rsiHelp
-                if (conv > bestConv) {
-                    if (bestSide != 0 && bestSide != side && conv >= need && bestConv >= need) conflict = true
-                    bestSide = side; bestConv = conv; bestName = "Gut sweep"
-                }
+                offer(side, conv, "Gut sweep")
             }
         }
 
-        if (bestSide == 0 || conflict || bestConv < need) return base
+        if (bestSide == 0 || conflict) return base
         val tag = if (bestSide > 0) "BUY" else "SELL"
         return Decision(
             bestSide,
