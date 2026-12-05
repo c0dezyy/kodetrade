@@ -68,6 +68,7 @@ class OverlayService : Service() {
     ) {
         var exitPrice = Double.NaN
         var exitPix = Float.NaN
+        var firstJudgeAt = 0L        // when settle() first looked at this trade (balance may still be updating)
     }
 
     private val modes = listOf(
@@ -921,10 +922,25 @@ class OverlayService : Service() {
         }
     }
 
+    /** Chart verdict, same for BUY and SELL: +1 = price went our way, -1 = against us, 0 = unknown/tie. */
+    private fun chartVerdict(pt: Pending): Int {
+        var d = Double.NaN
+        var minMove = 0.0
+        if (!pt.exitPrice.isNaN() && !pt.entryPrice.isNaN()) d = (pt.exitPrice - pt.entryPrice) * pt.side
+        else if (!pt.exitPix.isNaN()) {
+            d = ((pt.exitPix - pt.entryPix) * pt.side).toDouble()
+            minMove = 1.0
+        }
+        if (d.isNaN()) return 0
+        return if (d > minMove) 1 else if (d < -minMove) -1 else 0
+    }
+
     private fun settle(pt: Pending, candles: List<Candle>) {
-        pending = null
+        val nowMs = System.currentTimeMillis()
+        if (pt.firstJudgeAt == 0L) pt.firstJudgeAt = nowMs
         var res = 0
         var detail = ""
+        val chart = chartVerdict(pt)
         // 1) LIVE: the balance is the truth once it has changed
         if (pt.live) {
             val b = info?.balance ?: -1.0
@@ -936,20 +952,25 @@ class OverlayService : Service() {
                 } else if (diff < -0.005) {
                     res = -1
                     detail = String.format("%+.2f bal", diff)
+                    // The stake is taken when the trade opens and the payout comes back a moment after it
+                    // ends (a SELL win was being read as L while the payout was still on its way).
+                    // A "lost" balance that contradicts a clear winning chart is not final yet: wait.
+                    if (chart > 0 && nowMs - pt.firstJudgeAt < 6000L) return
+                    // still no payout after waiting, chart clearly won: the chart decides
+                    if (chart > 0) {
+                        res = 1
+                        detail = "chart (balance late)"
+                    }
                 }
-                balance = b
+                if (!detail.startsWith("chart")) balance = b
             }
         }
+        pending = null
         // 2) balance hidden / unchanged: judge by the chart, entry price vs the price at expiry
+        //    (win = price moved the way we traded: BUY up, SELL down)
         if (res == 0) {
-            var d = Double.NaN
-            if (!pt.exitPrice.isNaN() && !pt.entryPrice.isNaN()) d = (pt.exitPrice - pt.entryPrice) * pt.side
-            else if (!pt.exitPix.isNaN()) d = ((pt.exitPix - pt.entryPix) * pt.side).toDouble()
-            if (!d.isNaN()) {
-                val minMove = if (pt.exitPrice.isNaN() || pt.entryPrice.isNaN()) 1.0 else 0.0
-                res = if (d > minMove) 1 else if (d < -minMove) -1 else 0
-                detail = if (pt.live) "chart" else "paper"
-            }
+            res = chart
+            if (chart != 0 || !pt.exitPrice.isNaN() || !pt.exitPix.isNaN()) detail = if (pt.live) "chart" else "paper"
         }
         if (pt.slot == slotId) {
             if (res < 0) slotLost = true
