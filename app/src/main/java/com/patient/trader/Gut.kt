@@ -238,7 +238,10 @@ object Gut {
 
         // ---- 2. instinct (no classic setup) ----
         val br = base.reason
-        if (br.contains("conflict") || br.contains("blocked") || br.contains("Counter-trend") || br.contains("Against")) return base
+        if (br.contains("blocked") || br.contains("Counter-trend") || br.contains("Against")) return base
+        // classic signals disagreeing (usually a reversal vote against a running trend) no longer silences the
+        // live read completely: only the continuation "Gut follow" entry may still act, and it must be extra sure
+        val conflictOnly = br.contains("conflict")
 
         // trade time decides how picky the gut is: long trades need more proof, very short ones need momentum
         val need = p.gutMin + 0.1f * bump + 0.04f * lossStreak + (if (tsec >= 60) 0.05f else 0f)
@@ -257,7 +260,8 @@ object Gut {
         var conflict = false
 
         fun offer(side: Int, conv: Float, name: String) {
-            if (conv < need) return
+            if (conflictOnly && name != "Gut follow") return
+            if (conv < need + (if (conflictOnly) 0.05f else 0f)) return
             if (bestSide != 0 && bestSide != side) conflict = true
             if (conv > bestConv) {
                 bestSide = side
@@ -331,6 +335,44 @@ object Gut {
                         0.15f * htfAgree +
                         0.20f * clamp01(abs(sp.a1200) / 0.35f) - 0.08f * chase
                     offer(side, conv + oBonus, "Gut long")
+                }
+            }
+
+            // early follow: the previous candle was confident one way and the candle forming now is already a
+            // PROPER-size body the same way. No need to wait for it to become super long, and no need to wait for
+            // the next candle: decide as soon as the body, its shape, the speed and the pace all say it is solid.
+            run {
+                val last = c[n - 1]
+                val pb = abs(last.close - last.open) / atr
+                val prevSame = last.green == (side > 0)
+                val agWick = if (rg <= 0f) 1f else (if (side > 0) upper else lower) / rg
+                val peak = if (side > 0) f.high - f.open else f.open - f.low
+                val cur = fMove * side
+                val retr = if (peak > 0f) ((peak - cur) / peak).coerceAtLeast(0f) else 1f
+                val roomF = if (side > 0) hh10 - f.close else f.close - ll10
+                val trendOk = if (p.htfStrict) (trendDir == side && htf != -side) else (htf != -side || p.longCounterHtf)
+                // past says CONTINUE (not tired, not flipping) and the last candle itself was a real, confident body
+                val pastOk = ol.prev == side && ol.dir == side && ol.flip <= 0.25f && prevSame && pb >= p.followPrev
+                // the speed must not be turning / stalling against the push
+                val spFollow = !sp.live || (sp.state != "TURN" && !(sp.state == "DEAD") &&
+                    !(sp.state == "STALL" && sp.dir != side))
+                // on pace to become a proper long candle (a slow candle late in its life is not confident)
+                val onPace = if (CandleClock.synced) {
+                    val el = (CandleClock.into(now).toFloat() / (CandleClock.tfSec * 1000f)).coerceIn(0.12f, 1f)
+                    mv / el >= 0.8f * p.longMv
+                } else true
+                if (pastOk && mv >= p.followMv && mv < p.longMv && bodyShare >= 0.68f && agWick <= 0.25f &&
+                    retr <= p.retrace && trendOk && spFollow && onPace &&
+                    (roomF <= 0f || roomF >= 0.25f * atr) && Forming.flips() <= p.maxCross
+                ) {
+                    val sizeScore = clamp01((mv - 0.6f * p.followMv) / (0.8f * p.followMv))
+                    val conv = 0.25f * sizeScore +
+                        0.20f * clamp01((bodyShare - 0.6f) / 0.3f) +
+                        0.20f * clamp01((ol.cont - 0.5f) / 0.4f) +
+                        0.15f * htfAgree +
+                        0.20f * clamp01(sp.a1200 * side / 0.25f) +
+                        0.10f * clamp01(1f - retr / maxOf(p.retrace, 0.05f)) - 0.10f
+                    offer(side, conv + oBonus, "Gut follow")
                 }
             }
 

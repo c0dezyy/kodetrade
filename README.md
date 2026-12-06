@@ -106,3 +106,17 @@ download `PatientTrader-debug-apk` from the run's Artifacts.
 - A balance that jumps by more than half is treated as an OCR misread and the chart decides.
 - Chart fallback: a 1-pixel move now counts (it needed 2 px before, so short trades were often counted as neither W nor L).
 - The log line still shows how each trade was judged: `bal`, `chart` or `paper`.
+
+## v4.0 - early follow entry (decide on a proper-size body, not a super long one)
+- **Problem:** when the previous candle was a confident move and the live candle was also going the same way, the bot still waited (for the next candle, or until the live candle became very long, 0.9+ ATR) before deciding.
+- **New entry `Gut follow`:** fires as soon as the live candle is a *proper-size* body, below the long-candle size, when all of this holds: the previous closed candle was a real body the same way, the past candles say CONTINUE (not tired, not flipping), the live body reached the mode minimum, the body share is high, the against-wick is small, it gave little back, price speed is not turning / stalling / dead, the candle is on pace to become a proper long candle, there is room before the recent high / low, the higher-timeframe trend agrees (SAFE: strictly), and Forming.kt is happy (settled, not flipping around its open).
+- **Still not chasing:** above the long-candle size the existing `Gut long` rules apply; above 1.7 ATR it never chases.
+- **Classic-signal conflict no longer silences the live read:** only `Gut follow` may still act then, and it needs a higher conviction (+0.05).
+- **Per mode:**
+
+| | SAFE | BALANCED | RISKY |
+|---|---|---|---|
+| Live body needed (ATR) | 0.42 | 0.32 | 0.24 |
+| Previous candle body needed (ATR) | 0.55 | 0.45 | 0.35 |
+| Max give-back | 18% | 25% | 33% |
+| Conviction needed | 0.80 | 0.70 | 0.60 (raised after losses) |

@@ -46,7 +46,10 @@ class Params(
     val longMv: Float = 0.9f,      // ATR move that makes the forming candle a "long candle" entry
     val longCap: Float = 2.2f,     // ... and the size where it is too late to chase
     val retrace: Float = 0.25f,    // share of the move the long candle may give back and still count as strong
-    val longCounterHtf: Boolean = false   // long-candle entry allowed against the higher-timeframe trend
+    val longCounterHtf: Boolean = false,  // long-candle entry allowed against the higher-timeframe trend
+    // ---- early "follow" entry: previous candle confident + live candle already a proper-size body
+    val followMv: Float = 0.32f,   // ATR body the live candle needs to be a proper (not super long) confident candle
+    val followPrev: Float = 0.45f  // ATR body the previous closed candle needs to count as confident
 )
 
 /** kind: 1 = trend following, -1 = reversal / mean reversion */

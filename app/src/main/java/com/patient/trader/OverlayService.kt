@@ -77,13 +77,16 @@ class OverlayService : Service() {
     private val modes = listOf(
         Params(4.6f, 3, 62, "SAFE", 0.25f, true, 0.78f, 0.80f, 2,
             settleFrac = 0.15f, settleMinMs = 3000L, maxCross = 1, calmMs = 2500L, minMove = 0.22f,
-            longMv = 1.1f, longCap = 1.9f, retrace = 0.18f, longCounterHtf = false),
+            longMv = 1.1f, longCap = 1.9f, retrace = 0.18f, longCounterHtf = false,
+            followMv = 0.42f, followPrev = 0.55f),
         Params(3.4f, 2, 52, "BALANCED", 0.35f, false, 0.68f, 0.70f, 3,
             settleFrac = 0.10f, settleMinMs = 2000L, maxCross = 2, calmMs = 1800L, minMove = 0.14f,
-            longMv = 0.9f, longCap = 2.2f, retrace = 0.25f, longCounterHtf = false),
+            longMv = 0.9f, longCap = 2.2f, retrace = 0.25f, longCounterHtf = false,
+            followMv = 0.32f, followPrev = 0.45f),
         Params(2.5f, 2, 40, "RISKY", 0.50f, false, 0.58f, 0.60f, 4,
             settleFrac = 0.06f, settleMinMs = 1200L, maxCross = 3, calmMs = 1200L, minMove = 0.07f,
-            longMv = 0.7f, longCap = 2.6f, retrace = 0.33f, longCounterHtf = true)
+            longMv = 0.7f, longCap = 2.6f, retrace = 0.33f, longCounterHtf = true,
+            followMv = 0.24f, followPrev = 0.35f)
     )
 
     private lateinit var wm: WindowManager
