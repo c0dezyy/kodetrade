@@ -120,3 +120,9 @@ download `PatientTrader-debug-apk` from the run's Artifacts.
 | Previous candle body needed (ATR) | 0.55 | 0.45 | 0.35 |
 | Max give-back | 18% | 25% | 33% |
 | Conviction needed | 0.80 | 0.70 | 0.60 (raised after losses) |
+
+## v4.1 - keep long consistent candles, avoid choppy small-candle patterns (Rhythm.kt)
+- **Problem:** the quality check called any candle bigger than 2.5x the median "Spike candle - unsafe" and a forming candle bigger than 2.2x "Fast move - unsafe". In a market with a run of long consistent candles that blocked the trade, lowered the quality score, and after ~5 s the market was dumped as "very risky". Meanwhile the small mixed candles that follow a run (flipping colours, overlapping, going nowhere) passed.
+- **Long consistent candles are kept:** a big candle is a trend, not a spike, when it is mostly body, has a clean wick against the move and has a same-colour neighbour (the one before it, the one after it, or the forming one). Size is still capped (4.5x the median closed, 4x live), so a real spike, a candle with a huge wick, or one followed by the opposite colour still blocks. The same rule is used for the quality score, the "uneven candle sizes" penalty and `Potential`.
+- **Choppy pattern is blocked:** over the last 8 closed candles it scores colour flips, efficiency of the closes, overlap between neighbouring candles and the share of small bodies; 4+ points = `Choppy, going nowhere`, no entries, and the normal "poor candles" market change applies if it stays that way. Two fresh solid candles in the same direction cancel it at once, and trends with ordinary pullbacks score 0.
+- Checked on synthetic candle sequences only (long runs, isolated spikes, wicks, pullbacks, slow trends, chop). Not compiled or run on a live chart.

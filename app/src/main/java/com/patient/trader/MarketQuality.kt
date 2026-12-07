@@ -21,9 +21,14 @@ object MarketQuality {
         val med = sorted[sorted.size / 2]
         if (med < 2f) return Quality(5, true, "Candles too small / flat")
 
-        val spikes = ranges.count { it > 2.5f * med }
-        val recentSpike = closed.takeLast(3).any { it.high - it.low > 2.5f * med }
-        val fast = forming.high - forming.low > 2.2f * med
+        // a long candle that belongs to a consistent run (same colour neighbour, real body, clean wick) is a
+        // trend, not a spike: only the big candles that do NOT fit a run count as spikes
+        val off = closed.size - recent.size
+        fun bigSpike(i: Int): Boolean =
+            (closed[i].high - closed[i].low) > 2.5f * med && !Rhythm.consistentBig(closed, i, med, forming)
+        val spikes = recent.indices.count { bigSpike(off + it) }
+        val recentSpike = (closed.size - 3 until closed.size).any { it >= 0 && bigSpike(it) }
+        val fast = forming.high - forming.low > 2.2f * med && !Rhythm.liveConsistent(closed, forming, med)
 
         val l8 = closed.takeLast(8)
         var flips8 = 0
@@ -41,10 +46,15 @@ object MarketQuality {
         val wick10 = closed.takeLast(10).map { wickShare(it) }.average().toFloat()
 
         val er = Ind.er(closed.map { it.close }, 14)
-        val mean = ranges.average().toFloat()
+        // long candles of a consistent run do not count as "uneven candle sizes"
+        val evenRanges = recent.indices.map { i ->
+            val r = ranges[i]
+            if (r > 2.5f * med && Rhythm.consistentBig(closed, off + i, med, forming)) 2.5f * med else r
+        }
+        val mean = evenRanges.average().toFloat()
         var v = 0f
-        for (r in ranges) v += (r - mean) * (r - mean)
-        val cv = if (mean <= 0f) 2f else sqrt(v / ranges.size) / mean
+        for (r in evenRanges) v += (r - mean) * (r - mean)
+        val cv = if (mean <= 0f) 2f else sqrt(v / evenRanges.size) / mean
 
         val sSize = if (med < 4f) 0.5f else if (med > 220f) 0.6f else 1f
         val sSpike = (1f - spikes * 0.25f).coerceIn(0f, 1f)
@@ -59,6 +69,9 @@ object MarketQuality {
         if (fast) return Quality(minOf(score, 30), true, "Fast move - unsafe")
         if (flips8 >= 6) return Quality(minOf(score, 35), true, "Choppy market")
         if (wick4 > 0.7f) return Quality(minOf(score, 35), true, "Indecision (long wicks)")
+        // small mixed candles that overlap and go nowhere (typically after a run ran out): do not trade
+        val chop = Rhythm.chop(closed, Ind.atr(closed, 14))
+        if (chop.chop) return Quality(minOf(score, 35), true, "Choppy, going nowhere (${chop.tag})")
         return Quality(score, false, "ok")
     }
 }

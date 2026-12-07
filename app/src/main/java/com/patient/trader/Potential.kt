@@ -36,6 +36,7 @@ object Potential {
 
     fun look(candles: List<Candle>): Pot {
         val c = candles.dropLast(1)
+        val n0 = c.size
         if (c.size < 16) return EMPTY
         val atr = Ind.atr(c, 14)
         if (atr < 1f) return EMPTY
@@ -49,9 +50,13 @@ object Potential {
 
         val ranges = w.map { it.high - it.low }.sorted()
         val med = ranges[ranges.size / 2]
-        val spikeClosed = c.takeLast(3).any { (it.high - it.low) > 3.0f * max(med, 1f) }
+        val medS = max(med, 1f)
         val f = candles.last()
-        val spikeLive = (f.high - f.low) > 2.6f * max(med, 1f)
+        // big candles that belong to a consistent run are the potential itself, not a spike
+        val spikeClosed = (n0 - 3 until n0).any { i ->
+            i >= 0 && (c[i].high - c[i].low) > 3.0f * medS && !Rhythm.consistentBig(c, i, medS, f)
+        }
+        val spikeLive = (f.high - f.low) > 2.6f * medS && !Rhythm.liveConsistent(c, f, medS)
         val spike = spikeClosed || spikeLive
 
         val last20 = w.takeLast(20)
