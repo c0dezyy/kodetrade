@@ -65,10 +65,14 @@ object MarketQuality {
         val score = (100f * (0.15f * sSize + 0.25f * sSpike + 0.20f * sChop +
             0.15f * sWick + 0.15f * sTrend + 0.10f * sCv)).toInt()
 
+        // Human-style context: preserve a market with demonstrated directional potential,
+        // but never excuse an isolated spike or an unsafe live acceleration.
+        val potential = Potential.look(c)
         if (recentSpike) return Quality(minOf(score, 30), true, "Spike candle - unsafe")
         if (fast) return Quality(minOf(score, 30), true, "Fast move - unsafe")
-        if (flips8 >= 6) return Quality(minOf(score, 35), true, "Choppy market")
-        if (wick4 > 0.7f) return Quality(minOf(score, 35), true, "Indecision (long wicks)")
+        if (flips8 >= 6 && !potential.strong) return Quality(minOf(score, 35), true, "Choppy market")
+        if (wick4 > 0.7f && !potential.strong) return Quality(minOf(score, 35), true, "Indecision (long wicks)")
+        if (potential.strong) return Quality(maxOf(score, 55), false, "Directional potential: ${potential.tag()}")
         return Quality(score, false, "ok")
     }
 }

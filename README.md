@@ -139,3 +139,13 @@ download `PatientTrader-debug-apk` from the run's Artifacts.
 - **New markets**: a market whose candles look ugly while observing is rejected.
 - **No entry against a big run** (4+ ATR over 15 candles) until 2 fresh solid candles the other way confirm the reversal. This is the "BUY at the bottom of a down run" loss in the EUR/TRY chart. It only skips the entry and never changes the market.
 - Checked on synthetic sequences only; not compiled or run on a live chart.
+
+## Version 4.4 — Human Intelligence context layer
+
+- Adds `HumanIntel` to classify trending, ranging, transitional, unstable, and insufficient-data conditions.
+- Adds a forming-candle read based on body size relative to ATR, close location, and opposing wick share. This is descriptive context, not a standalone trade signal.
+- Preserves markets with demonstrated directional potential when short-term chop or wick filters would otherwise reject them.
+- Keeps hard safety blocks for isolated spikes and unusually fast live candles.
+- Keeps the existing overlay and decision flow; this release does not add automatic real-money execution.
+
+Signals remain uncertain. Validate with historical replay and demo/paper testing before relying on them.

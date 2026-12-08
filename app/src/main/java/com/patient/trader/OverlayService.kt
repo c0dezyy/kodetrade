@@ -1771,7 +1771,8 @@ class OverlayService : Service() {
 
         // ---- going back and forth? no entries, and leave if it stays that way ----
         val chop = Sneak.choppy(candles)
-        if (chop != null) {
+        val humanRead = HumanIntel.assess(candles)
+        if (chop != null && humanRead.regime != HumanIntel.Regime.TRENDING) {
             if (choppySince == 0L) choppySince = now
             if (d.side != 0) d = Decision(0, "WAIT market going back and forth: $chop", d.quality)
         } else {
