@@ -69,11 +69,16 @@ object Rhythm {
 
     private val NO_CHOP = Chop(false, 0, "")
 
-    /** Is the market printing small, mixed, overlapping candles that go nowhere? (closed candles only) */
+    /**
+     * Is the market printing ONLY small, mixed, overlapping candles that go nowhere? (closed candles only)
+     * A window that also holds a long candle is a normal mix and is never chop.
+     */
     fun chop(closed: List<Candle>, atr: Float): Chop {
         if (closed.size < 12 || atr < 1f) return NO_CHOP
         if (freshRun(closed, atr)) return NO_CHOP
         val w = closed.takeLast(8)
+        // a mix of long and short candles is fine: only a window made of short candles only can be "going nowhere"
+        if (w.any { body(it) >= 0.8f * atr && range(it) > 0f && body(it) / range(it) >= 0.5f }) return NO_CHOP
         var flips = 0
         for (i in 1 until w.size) if (w[i].green != w[i - 1].green) flips++
         val er8 = Ind.er(closed.takeLast(9).map { it.close }, 8)

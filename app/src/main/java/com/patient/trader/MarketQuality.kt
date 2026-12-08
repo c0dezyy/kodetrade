@@ -69,9 +69,6 @@ object MarketQuality {
         if (fast) return Quality(minOf(score, 30), true, "Fast move - unsafe")
         if (flips8 >= 6) return Quality(minOf(score, 35), true, "Choppy market")
         if (wick4 > 0.7f) return Quality(minOf(score, 35), true, "Indecision (long wicks)")
-        // small mixed candles that overlap and go nowhere (typically after a run ran out): do not trade
-        val chop = Rhythm.chop(closed, Ind.atr(closed, 14))
-        if (chop.chop) return Quality(minOf(score, 35), true, "Choppy, going nowhere (${chop.tag})")
         return Quality(score, false, "ok")
     }
 }

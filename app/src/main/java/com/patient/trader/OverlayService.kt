@@ -1796,6 +1796,12 @@ class OverlayService : Service() {
             if (sr != null) d = sr
         }
 
+        // only short candles going nowhere: skip this entry, but never change the market because of it
+        if (d.side != 0 && candles.size > MIN_CANDLES) {
+            val rc = Rhythm.chop(candles.dropLast(1), Ind.atr(candles.dropLast(1), 14))
+            if (rc.chop) d = Decision(0, "WAIT only short candles going nowhere (${rc.tag})", d.quality)
+        }
+
         lastQuality = d.quality
         if (d.quality in 1 until POOR_Q) {
             if (poorSince == 0L) poorSince = now
