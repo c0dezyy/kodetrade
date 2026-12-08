@@ -47,6 +47,7 @@ class OverlayService : Service() {
         private const val BAD_MARKET_MS = 240000L          // a rejected market may be looked at again after 4 min
         private const val MAX_SWITCHES = 14
         private const val CHOP_FOR_MS = 5000L
+        private const val UGLY_FOR_MS = 12000L       // ugly / unstable pattern for this long (leaky meter) = change market
         private const val EVAL_MS = 30000L
         private const val OBSERVE_MS = 10000L        // watch a market this long before the first trade
         private const val SHORT_FOR_MS = 4000L       // many short candles for this long = change market
@@ -201,6 +202,8 @@ class OverlayService : Service() {
     @Volatile private var msGoodSince = 0L
     @Volatile private var msBadSince = 0L
     @Volatile private var riskySince = 0L
+    @Volatile private var uglyAcc = 0L          // leaky meter: grows while the pattern is ugly, drains slowly when it is not
+    @Volatile private var uglyAt = 0L
     @Volatile private var shortSince = 0L
     @Volatile private var observeUntil = 0L
     @Volatile private var lastScanAt = 0L
@@ -1029,7 +1032,9 @@ class OverlayService : Service() {
             cooldownUntil = maxOf(cooldownUntil, System.currentTimeMillis() + 3000L)
             // losing on this market: do not hesitate, change it
             if (mktL >= 2 && mktL > mktW) switchAfterLoss = true
+            else if (lossStreak >= 2) switchAfterLoss = true
             else if (Sneak.choppy(candles) != null) switchAfterLoss = true
+            else if (Rhythm.ugly(candles.dropLast(1)).ugly) switchAfterLoss = true
         }
         val nm = if (pt.side > 0) "BUY" else "SELL"
         val word = if (res > 0) "WIN" else if (res < 0) "LOSS" else "TIE/?"
@@ -1045,6 +1050,7 @@ class OverlayService : Service() {
 
     /** Switches market by itself when AUTO MKT is on and the accessibility service works; otherwise stops and asks you. */
     private fun changeMarket(why: String) {
+        uglyAcc = 0L
         if (autoMkt && TapService.ready()) {
             beginSwitch(why, System.currentTimeMillis())
             return
@@ -1266,7 +1272,9 @@ class OverlayService : Service() {
             val pot = Potential.look(candles)
             lastPot = pot.score
             val scWhy = if (pot.strong) null else sc.reason
-            val good = !q.block && q.score >= modes[modeIdx].minQuality + 6 && chopNew == null && scWhy == null
+            val ugNew = Rhythm.ugly(candles.dropLast(1))
+            val good = !q.block && q.score >= modes[modeIdx].minQuality + 6 && chopNew == null && scWhy == null &&
+                !ugNew.ugly
             if (now - lastScanAt >= 400L) {            // one sample every ~0.4 s
                 lastScanAt = now
                 scanN++
@@ -1284,7 +1292,7 @@ class OverlayService : Service() {
             } else {
                 msGoodSince = 0L
                 if (msBadSince == 0L) msBadSince = now
-                scanReject = scWhy ?: chopNew ?: q.reason
+                scanReject = scWhy ?: chopNew ?: (if (ugNew.ugly) "ugly pattern (${ugNew.tag})" else q.reason)
             }
             val watched = now - msEvalStart
             val goodShare = if (scanN > 0) scanGood / scanN.toFloat() else 0f
@@ -1305,6 +1313,7 @@ class OverlayService : Service() {
                 choppySince = 0L
                 shortSince = 0L
                 observeUntil = 0L
+                uglyAcc = 0L
                 switchAfterLoss = false
                 lastAct = "MKT $nm"
                 lastSetupAt = now
@@ -1801,6 +1810,17 @@ class OverlayService : Service() {
             val rc = Rhythm.chop(candles.dropLast(1), Ind.atr(candles.dropLast(1), 14))
             if (rc.chop) d = Decision(0, "WAIT only short candles going nowhere (${rc.tag})", d.quality)
         }
+        // no entry against a big run before a real reversal shows (the bounce in the tail of a run is noise)
+        if (d.side != 0) {
+            val cr = Rhythm.counterRun(candles.dropLast(1), d.side)
+            if (cr != null) d = Decision(0, "WAIT $cr", d.quality)
+        }
+        // ugly / unstable / risky pattern: a leaky meter (flicker does not reset it) decides when to leave
+        val ugNow = Rhythm.ugly(candles.dropLast(1))
+        val uglyDt = if (uglyAt == 0L) 0L else (now - uglyAt).coerceIn(0L, 1000L)
+        uglyAt = now
+        if (ugNow.ugly || d.quality in 1..30 || chop != null) uglyAcc += uglyDt
+        else uglyAcc = (uglyAcc - uglyDt / 2).coerceAtLeast(0L)
 
         lastQuality = d.quality
         if (d.quality in 1 until POOR_Q) {
@@ -1826,6 +1846,8 @@ class OverlayService : Service() {
                     scanWhy ?: "many short candles"
                 choppySince != 0L && now - choppySince >= (if (mktL > 0) CHOP_FOR_MS / 2 else CHOP_FOR_MS) ->
                     "market going back and forth ($chop)"
+                uglyAcc >= (if (mktL > 0) UGLY_FOR_MS / 2 else UGLY_FOR_MS) ->
+                    "pattern ugly / unstable (${if (ugNow.ugly) ugNow.tag else chop ?: d.reason})"
                 riskySince != 0L && now - riskySince >= RISKY_FOR_MS -> "market is very risky (spikes / flat / chop)"
                 poorSince != 0L && now - poorSince >= POOR_FOR_MS -> "candles are poor"
                 now - lastSetupAt >= noSetupMs -> "no setups for ${noSetupMs / 1000}s"

@@ -98,4 +98,67 @@ object Rhythm {
         val tag = "flips $flips/7, ER ${"%.2f".format(er8)}, overlap ${"%.2f".format(overlap)}, small ${(small * 100).toInt()}%"
         return Chop(pts >= 4, pts, tag)
     }
+
+    class Ugly(val ugly: Boolean, val points: Int, val tag: String)
+
+    private val NOT_UGLY = Ugly(false, 0, "")
+
+    /**
+     * Is the pattern of the last 10 closed candles ugly: unstable, inconsistent, risky? Scored on colour
+     * flips, how little the closes actually progress, overlap between neighbours, wick share and
+     * long-candle whipsaws (a long candle one way right after a long candle the other way).
+     * 6+ points = ugly. A fresh run of 2 solid candles in one direction cancels it.
+     * A mix of long and short candles that still goes somewhere scores low.
+     */
+    fun ugly(closed: List<Candle>): Ugly {
+        if (closed.size < 14) return NOT_UGLY
+        val atr = Ind.atr(closed, 14)
+        if (atr < 1f || freshRun(closed, atr)) return NOT_UGLY
+        val w = closed.takeLast(10)
+        var flips = 0
+        var whip = 0
+        var ovSum = 0f
+        var wickSum = 0f
+        for (i in w.indices) {
+            val rg = range(w[i])
+            wickSum += if (rg <= 0f) 1f else (rg - body(w[i])) / rg
+            if (i == 0) continue
+            if (w[i].green != w[i - 1].green) {
+                flips++
+                if (body(w[i]) >= 0.7f * atr && body(w[i - 1]) >= 0.7f * atr) whip++
+            }
+            val den = min(range(w[i]), range(w[i - 1]))
+            val ov = max(0f, min(w[i].high, w[i - 1].high) - max(w[i].low, w[i - 1].low))
+            ovSum += if (den <= 0f) 1f else min(1f, ov / den)
+        }
+        val er10 = Ind.er(closed.takeLast(11).map { it.close }, 10)
+        val overlap = ovSum / (w.size - 1)
+        val wick = wickSum / w.size
+
+        val pts = (if (flips >= 6) 3 else if (flips == 5) 2 else if (flips == 4) 1 else 0) +
+            (if (er10 < 0.15f) 3 else if (er10 < 0.25f) 2 else if (er10 < 0.35f) 1 else 0) +
+            (if (overlap >= 0.6f) 2 else if (overlap >= 0.5f) 1 else 0) +
+            (if (wick >= 0.6f) 2 else if (wick >= 0.5f) 1 else 0) +
+            (if (whip >= 2) 2 else if (whip == 1) 1 else 0)
+        val tag = "flips $flips/9, ER ${"%.2f".format(er10)}, overlap ${"%.2f".format(overlap)}, wicks ${"%.2f".format(wick)}, whips $whip"
+        return Ugly(pts >= 6, pts, tag)
+    }
+
+    /**
+     * Entry against a big run (4+ ATR over the last 15 candles) before the market has shown a real reversal
+     * (2 fresh solid candles the other way): the bounce is usually just noise in the tail of the run.
+     * Returns why it is blocked, or null when the entry is fine.
+     */
+    fun counterRun(closed: List<Candle>, side: Int): String? {
+        val n = closed.size
+        if (n < 20 || side == 0) return null
+        val atr = Ind.atr(closed, 14)
+        if (atr < 1f) return null
+        val run = (closed[n - 1].close - closed[n - 16].close) / atr
+        if (abs(run) < 4f) return null
+        val runDir = if (run > 0f) 1 else -1
+        if (side == runDir) return null
+        if (freshRun(closed, atr) && closed[n - 1].green == (side > 0)) return null
+        return "against a ${"%.1f".format(abs(run))} ATR run, no confirmed reversal yet"
+    }
 }

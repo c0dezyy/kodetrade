@@ -131,3 +131,11 @@ download `PatientTrader-debug-apk` from the run's Artifacts.
 - The v4.1 chop rule was part of the market quality block, so it counted as a poor / risky market and made the bot change market too often. It is removed from there.
 - Chop now only applies when the last 8 closed candles are ALL short (no long candle among them; a mix of long and short candles is normal and is traded). When it applies it only skips that one entry (`WAIT only short candles going nowhere`); it never starts a market change. Markets made only of short candles are still handled by the existing short-candle scan.
 - Two fresh solid candles in the same direction still cancel it at once. The long-consistent-candle fix from v4.1 is unchanged.
+
+## v4.3 - leave a market when its pattern turns ugly (and a few safety rails)
+- **Ugly-pattern detector (`Rhythm.ugly`)**: scores the last 10 closed candles on colour flips, how little the closes progress (ER), overlap between neighbours, wick share and long-candle whipsaws. 6+ points = ugly. A mix of long and short candles that still goes somewhere scores low. Two fresh solid candles in one direction cancel it.
+- **Leaky meter instead of a strict timer**: the old "must stay bad for N seconds in a row" timers were reset by the forming candle flickering, so the bot rarely left. Now ugly time (ugly pattern, risky quality, or going back and forth) fills a meter that drains at half speed when the pattern is fine. 12 s of ugliness = change market (6 s after a loss on this market).
+- **After a loss**: change market at once if the pattern is ugly, or after 2 losses in a row.
+- **New markets**: a market whose candles look ugly while observing is rejected.
+- **No entry against a big run** (4+ ATR over 15 candles) until 2 fresh solid candles the other way confirm the reversal. This is the "BUY at the bottom of a down run" loss in the EUR/TRY chart. It only skips the entry and never changes the market.
+- Checked on synthetic sequences only; not compiled or run on a live chart.
